@@ -113,7 +113,7 @@ jobs:
       # ── Azure ─────────────────────────────────────────────
       - name: Azure — login
         if: inputs.cloud == 'azure'
-        uses: azure/login@v2   # TODO: pin to SHA — https://github.com/Azure/login
+        uses: azure/login@v3   # TODO: pin to SHA — https://github.com/Azure/login
         with:
           client-id: ${{ inputs.azure-client-id }}
           tenant-id: ${{ inputs.azure-tenant-id }}
