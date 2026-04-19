@@ -1,0 +1,172 @@
+# ============================================================
+# REUSABLE WORKFLOW: Automated Rollback
+# Trigger: workflow_dispatch (from monitoring alert) or called by deploy
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-rollback.yml@v1.0.0
+# ============================================================
+name: Reusable — Automated Rollback
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: "Service / deployment name to roll back"
+        required: true
+        type: string
+      environment:
+        description: "Target environment"
+        required: true
+        type: string
+      deploy-type:
+        description: "Deploy type: k8s | ecs"
+        required: false
+        type: string
+        default: "k8s"
+      namespace:
+        description: "Kubernetes namespace"
+        required: false
+        type: string
+        default: "default"
+      rollback-to-revision:
+        description: "Specific revision to roll back to (k8s only). Leave blank for previous."
+        required: false
+        type: string
+        default: ""
+      reason:
+        description: "Reason for rollback (for audit log)"
+        required: false
+        type: string
+        default: "Automated rollback triggered by failed health check"
+    secrets:
+      KUBECONFIG_B64:
+        required: false
+      AWS_ROLE_ARN:
+        required: false
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  rollback:
+    name: "ROLLBACK: ${{ inputs.service-name }} in ${{ inputs.environment }}"
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      SLACK_ENABLED: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+
+    steps:
+      - name: Log rollback start
+        run: |
+          echo "::warning::ROLLBACK INITIATED for ${{ inputs.service-name }} in ${{ inputs.environment }}"
+          echo "Reason: ${{ inputs.reason }}"
+
+      - name: Notify Slack — rollback started
+        if: env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {
+              "text": ":rotating_light: *ROLLBACK* `${{ inputs.service-name }}` in *${{ inputs.environment }}*\nReason: ${{ inputs.reason }}\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      # ── Kubernetes Rollback ────────────────────────────────
+      - name: Setup kubectl
+        if: inputs.deploy-type == 'k8s'
+        uses: azure/setup-kubectl@3e0aec4d80787158d308d7b364cb1b702e7feb7f # v4.0.0
+
+      - name: Configure kubeconfig
+        if: inputs.deploy-type == 'k8s'
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBECONFIG_B64 }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Kubernetes — Show current state
+        if: inputs.deploy-type == 'k8s'
+        run: |
+          echo "=== Current deployment state ==="
+          kubectl describe deployment/${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} | grep -E "Image:|Replicas:|Conditions:" || true
+          echo ""
+          echo "=== Rollout history ==="
+          kubectl rollout history deployment/${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} || true
+
+      - name: Kubernetes — Execute rollback
+        if: inputs.deploy-type == 'k8s'
+        run: |
+          if [ -n "${{ inputs.rollback-to-revision }}" ]; then
+            echo "Rolling back to revision ${{ inputs.rollback-to-revision }}"
+            kubectl rollout undo deployment/${{ inputs.service-name }} \
+              -n ${{ inputs.namespace }} \
+              --to-revision=${{ inputs.rollback-to-revision }}
+          else
+            echo "Rolling back to previous version"
+            kubectl rollout undo deployment/${{ inputs.service-name }} \
+              -n ${{ inputs.namespace }}
+          fi
+          kubectl rollout status deployment/${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} \
+            --timeout=5m
+
+      - name: Kubernetes — Confirm rollback image
+        if: inputs.deploy-type == 'k8s'
+        run: |
+          echo "=== Active image after rollback ==="
+          kubectl get deployment/${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} \
+            -o jsonpath='{.spec.template.spec.containers[0].image}'
+          echo ""
+
+      # ── ECS Rollback (redeploy previous task def) ──────────
+      - name: Configure AWS credentials (OIDC)
+        if: inputs.deploy-type == 'ecs'
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: ECS — Rollback to previous task definition
+        if: inputs.deploy-type == 'ecs'
+        run: |
+          CURRENT_REVISION=$(aws ecs describe-services \
+            --cluster ${{ inputs.environment }} \
+            --services ${{ inputs.service-name }} \
+            --query 'services[0].taskDefinition' --output text | grep -o '[0-9]*$')
+          PREV_REVISION=$((CURRENT_REVISION - 1))
+          TASK_DEF_FAMILY=$(aws ecs describe-services \
+            --cluster ${{ inputs.environment }} \
+            --services ${{ inputs.service-name }} \
+            --query 'services[0].taskDefinition' --output text | sed 's/:[0-9]*$//')
+          echo "Rolling back from revision $CURRENT_REVISION to $PREV_REVISION"
+          aws ecs update-service \
+            --cluster ${{ inputs.environment }} \
+            --service ${{ inputs.service-name }} \
+            --task-definition "${TASK_DEF_FAMILY}:${PREV_REVISION}"
+          aws ecs wait services-stable \
+            --cluster ${{ inputs.environment }} \
+            --services ${{ inputs.service-name }}
+
+      # ── Write audit event ──────────────────────────────────
+      - name: Write rollback audit record
+        run: |
+          echo "### Rollback Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| | |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| Service | \`${{ inputs.service-name }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Environment | \`${{ inputs.environment }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Triggered by | \`${{ github.actor }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Reason | ${{ inputs.reason }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Time | $(date -u) |" >> $GITHUB_STEP_SUMMARY
+
+      - name: Notify Slack — rollback complete
+        if: success() && env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {"text": ":white_check_mark: *Rollback complete* for `${{ inputs.service-name }}` in *${{ inputs.environment }}*. Service is stable."}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

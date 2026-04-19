@@ -1,0 +1,179 @@
+# ============================================================
+# REUSABLE WORKFLOW: Deploy to Environment (Staging / Prod)
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-deploy-staging.yml@v1.0.0
+# ============================================================
+name: Reusable — Deploy to Environment
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Target environment: staging | production | dev"
+        required: true
+        type: string
+      image-tag:
+        description: "Docker image tag to deploy"
+        required: true
+        type: string
+      service-name:
+        description: "Service / deployment name"
+        required: true
+        type: string
+      deploy-type:
+        description: "Deploy type: k8s | ecs | lambda | appservice"
+        required: false
+        type: string
+        default: "k8s"
+      namespace:
+        description: "Kubernetes namespace (if deploy-type=k8s)"
+        required: false
+        type: string
+        default: "default"
+      aws-region:
+        description: "AWS region (if deploy-type=ecs or lambda)"
+        required: false
+        type: string
+        default: "us-east-1"
+      health-check-url:
+        description: "URL to verify deployment health"
+        required: false
+        type: string
+        default: ""
+      slack-notify:
+        description: "Send Slack notifications"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      KUBECONFIG_B64:
+        required: false
+      AWS_ROLE_ARN:
+        required: false
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.service-name }} → ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}   # GitHub Environment — enables approval gates
+    env:
+      SLACK_ENABLED: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Notify Slack — deployment started
+        if: inputs.slack-notify && env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {
+              "text": ":rocket: *Deploying* `${{ inputs.service-name }}` @ `${{ inputs.image-tag }}` to *${{ inputs.environment }}*",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": { "type": "mrkdwn", "text": ":rocket: *Deploying* `${{ inputs.service-name }}` to *${{ inputs.environment }}*\nImage: `${{ inputs.image-tag }}`\nCommit: <${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}|${{ github.sha }}>" }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      # ── Kubernetes Deploy ──────────────────────────────────
+      - name: Setup kubectl
+        if: inputs.deploy-type == 'k8s'
+        uses: azure/setup-kubectl@3e0aec4d80787158d308d7b364cb1b702e7feb7f # v4.0.0
+
+      - name: Configure kubeconfig
+        if: inputs.deploy-type == 'k8s'
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBECONFIG_B64 }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Deploy to Kubernetes
+        if: inputs.deploy-type == 'k8s'
+        run: |
+          kubectl set image deployment/${{ inputs.service-name }} \
+            ${{ inputs.service-name }}=${{ inputs.image-tag }} \
+            --namespace=${{ inputs.namespace }}
+          kubectl rollout status deployment/${{ inputs.service-name }} \
+            --namespace=${{ inputs.namespace }} \
+            --timeout=5m
+
+      # ── AWS ECS Deploy ─────────────────────────────────────
+      - name: Configure AWS credentials (OIDC)
+        if: inputs.deploy-type == 'ecs'
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Deploy to ECS
+        if: inputs.deploy-type == 'ecs'
+        run: |
+          TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition ${{ inputs.service-name }} \
+            --query taskDefinition)
+          NEW_TASK_DEF=$(echo $TASK_DEF | python3 -c "
+          import sys, json
+          td = json.load(sys.stdin)
+          for c in td['containerDefinitions']:
+              if c['name'] == '${{ inputs.service-name }}':
+                  c['image'] = '${{ inputs.image-tag }}'
+          for k in ['taskDefinitionArn','revision','status','requiresAttributes',
+                    'compatibilities','registeredAt','registeredBy']:
+              td.pop(k, None)
+          print(json.dumps(td))
+          ")
+          NEW_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "$NEW_TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+          aws ecs update-service \
+            --cluster ${{ inputs.environment }} \
+            --service ${{ inputs.service-name }} \
+            --task-definition $NEW_ARN
+          aws ecs wait services-stable \
+            --cluster ${{ inputs.environment }} \
+            --services ${{ inputs.service-name }}
+
+      # ── Health Check ───────────────────────────────────────
+      - name: Health check
+        if: inputs.health-check-url != ''
+        run: |
+          echo "Waiting for service to be healthy..."
+          for i in {1..12}; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ inputs.health-check-url }}" || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "Health check passed (HTTP $STATUS)"
+              exit 0
+            fi
+            echo "Attempt $i/12: HTTP $STATUS — retrying in 10s..."
+            sleep 10
+          done
+          echo "Health check failed after 2 minutes"
+          exit 1
+
+      # ── Notify success / failure ───────────────────────────
+      - name: Notify Slack — success
+        if: inputs.slack-notify && success() && env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {"text": ":white_check_mark: *Deployed* `${{ inputs.service-name }}` to *${{ inputs.environment }}* successfully!"}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      - name: Notify Slack — failure
+        if: inputs.slack-notify && failure() && env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {"text": ":x: *Deploy FAILED* `${{ inputs.service-name }}` to *${{ inputs.environment }}*. <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View logs>"}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

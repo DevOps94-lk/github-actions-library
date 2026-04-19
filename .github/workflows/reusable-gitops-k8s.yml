@@ -1,0 +1,100 @@
+# ============================================================
+# REUSABLE WORKFLOW: GitOps — Update image tag in manifest repo
+# Argo CD / Flux picks up the change and deploys
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-gitops-k8s.yml@v1.0.0
+# ============================================================
+name: Reusable — GitOps K8s Image Update
+
+on:
+  workflow_call:
+    inputs:
+      image-tag:
+        description: "New image tag to deploy"
+        required: true
+        type: string
+      image-name:
+        description: "Full image name (without tag)"
+        required: true
+        type: string
+      service-name:
+        description: "Service / app name"
+        required: true
+        type: string
+      environment:
+        description: "Target environment: dev | staging | production"
+        required: true
+        type: string
+      gitops-repo:
+        description: "GitOps manifests repo e.g. your-org/k8s-manifests"
+        required: true
+        type: string
+      manifests-path:
+        description: "Path to manifests in gitops repo"
+        required: false
+        type: string
+        default: "apps"
+    secrets:
+      GITOPS_TOKEN:
+        description: "PAT with write access to gitops repo"
+        required: true
+
+jobs:
+  gitops-update:
+    name: GitOps → ${{ inputs.environment }}/${{ inputs.service-name }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout GitOps repo
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+        with:
+          repository: ${{ inputs.gitops-repo }}
+          token: ${{ secrets.GITOPS_TOKEN }}
+          path: gitops
+
+      - name: Update image tag in manifests
+        run: |
+          cd gitops
+          MANIFEST_FILE="${{ inputs.manifests-path }}/${{ inputs.environment }}/${{ inputs.service-name }}/deployment.yaml"
+
+          if [ ! -f "$MANIFEST_FILE" ]; then
+            echo "ERROR: Manifest not found at $MANIFEST_FILE"
+            exit 1
+          fi
+
+          # Update image tag using sed (works for standard k8s manifests)
+          sed -i "s|image: ${{ inputs.image-name }}:.*|image: ${{ inputs.image-name }}:${{ inputs.image-tag }}|g" \
+            "$MANIFEST_FILE"
+
+          echo "Updated manifest:"
+          grep "image:" "$MANIFEST_FILE"
+
+      - name: Configure git identity
+        run: |
+          cd gitops
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Commit and push image tag update
+        run: |
+          cd gitops
+          git add .
+          git diff --staged --quiet && echo "No changes — already up to date" && exit 0
+          git commit -m "chore(deploy): update ${{ inputs.service-name }} to ${{ inputs.image-tag }} in ${{ inputs.environment }}
+
+          Service:     ${{ inputs.service-name }}
+          Environment: ${{ inputs.environment }}
+          Image:       ${{ inputs.image-name }}:${{ inputs.image-tag }}
+          Triggered:   ${{ github.repository }}@${{ github.sha }}"
+          git push
+
+      - name: Summary
+        run: |
+          echo "### GitOps Update Complete" >> $GITHUB_STEP_SUMMARY
+          echo "| Key | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|-----|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Service | \`${{ inputs.service-name }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Environment | \`${{ inputs.environment }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Image Tag | \`${{ inputs.image-tag }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| GitOps Repo | \`${{ inputs.gitops-repo }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Argo CD / Flux will now reconcile and deploy the new version." >> $GITHUB_STEP_SUMMARY

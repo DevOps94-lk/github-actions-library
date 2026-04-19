@@ -1,0 +1,106 @@
+# ============================================================
+# REUSABLE WORKFLOW: Container Image Security Scan (Trivy)
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-container-scan.yml@v1.0.0
+# ============================================================
+name: Reusable — Container Image Scan
+
+on:
+  workflow_call:
+    inputs:
+      image-ref:
+        description: "Full image reference to scan e.g. ghcr.io/org/app:sha-abc123"
+        required: true
+        type: string
+      fail-on:
+        description: "Fail if vulnerabilities of this severity found: CRITICAL | HIGH | MEDIUM"
+        required: false
+        type: string
+        default: "CRITICAL"
+      ignore-unfixed:
+        description: "Ignore vulnerabilities with no fix available"
+        required: false
+        type: boolean
+        default: true
+      upload-sarif:
+        description: "Upload results to GitHub Security tab (SARIF)"
+        required: false
+        type: boolean
+        default: true
+      generate-sbom:
+        description: "Generate and upload SBOM artifact"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  trivy-scan:
+    name: Trivy Scan — ${{ inputs.image-ref }}
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Login to GHCR (to pull private images)
+        uses: docker/login-action@343f7c4344506bcbf9b4de18042ae17996df046d # v3.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # ── Vulnerability scan ─────────────────────────────────
+      - name: Trivy — vulnerability scan (table output)
+        uses: aquasecurity/trivy-action@6e7b7d1fd3e4fef0c5fa8cce1229c54b2c9bd0d8 # 0.24.0
+        with:
+          image-ref: ${{ inputs.image-ref }}
+          format: "table"
+          exit-code: "0"   # don't fail here — we fail after SARIF upload
+          ignore-unfixed: ${{ inputs.ignore-unfixed }}
+          severity: "CRITICAL,HIGH,MEDIUM,LOW"
+
+      # ── SARIF upload for GitHub Security tab ───────────────
+      - name: Trivy — scan to SARIF
+        if: inputs.upload-sarif
+        uses: aquasecurity/trivy-action@6e7b7d1fd3e4fef0c5fa8cce1229c54b2c9bd0d8 # 0.24.0
+        with:
+          image-ref: ${{ inputs.image-ref }}
+          format: "sarif"
+          output: "trivy-results.sarif"
+          ignore-unfixed: ${{ inputs.ignore-unfixed }}
+          severity: "CRITICAL,HIGH"
+
+      - name: Upload SARIF to GitHub Security
+        if: inputs.upload-sarif
+        uses: github/codeql-action/upload-sarif@1b1aada464948af03b950897e5eb522f92603cc2 # v3.24.9
+        with:
+          sarif_file: "trivy-results.sarif"
+
+      # ── SBOM generation ────────────────────────────────────
+      - name: Trivy — generate SBOM (CycloneDX)
+        if: inputs.generate-sbom
+        uses: aquasecurity/trivy-action@6e7b7d1fd3e4fef0c5fa8cce1229c54b2c9bd0d8 # 0.24.0
+        with:
+          image-ref: ${{ inputs.image-ref }}
+          format: "cyclonedx"
+          output: "sbom.json"
+
+      - name: Upload SBOM as artifact
+        if: inputs.generate-sbom
+        uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        with:
+          name: sbom-${{ github.sha }}
+          path: sbom.json
+          retention-days: 90
+
+      # ── Enforcement gate ───────────────────────────────────
+      - name: Trivy — enforce severity gate
+        uses: aquasecurity/trivy-action@6e7b7d1fd3e4fef0c5fa8cce1229c54b2c9bd0d8 # 0.24.0
+        with:
+          image-ref: ${{ inputs.image-ref }}
+          format: "table"
+          exit-code: "1"   # FAIL CI
+          ignore-unfixed: ${{ inputs.ignore-unfixed }}
+          severity: ${{ inputs.fail-on }}

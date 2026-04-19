@@ -1,0 +1,65 @@
+# ============================================================
+# REUSABLE WORKFLOW: Workflow Version Manager / Dependabot config
+# Ensures callers stay on latest pinned versions
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-workflow-version.yml@v1.0.0
+# ============================================================
+name: Reusable — Workflow Version Check
+
+on:
+  workflow_call:
+    inputs:
+      check-caller-repos:
+        description: "Check that caller repos are pinned to a release tag (not @main)"
+        required: false
+        type: boolean
+        default: true
+      latest-version:
+        description: "Latest stable version tag of this workflow library"
+        required: true
+        type: string
+
+jobs:
+  version-check:
+    name: Workflow Version Health Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Verify no workflows pinned to @main
+        run: |
+          echo "Scanning for workflows pinned to @main (insecure)..."
+          VIOLATIONS=$(grep -r "uses:.*@main" .github/workflows/ 2>/dev/null \
+            | grep -v "^Binary" || true)
+          if [ -n "$VIOLATIONS" ]; then
+            echo "::error::Found workflows pinned to @main — pin to a release tag instead:"
+            echo "$VIOLATIONS"
+            exit 1
+          fi
+          echo "All workflow references are pinned correctly"
+
+      - name: Verify action SHAs are present (not tag-only)
+        run: |
+          echo "Scanning for actions pinned only to version tags (not SHA)..."
+          # Actions should be pinned like: uses: actions/checkout@<sha> # v4
+          # Warn on: uses: actions/checkout@v4 (no SHA)
+          UNSAFE=$(grep -r "uses:.*@v[0-9]" .github/workflows/ 2>/dev/null \
+            | grep -v "#" | grep -v "^Binary" || true)
+          if [ -n "$UNSAFE" ]; then
+            echo "::warning::These actions use tag-only pins (recommend SHA + comment):"
+            echo "$UNSAFE"
+          else
+            echo "All action references use SHA pins"
+          fi
+
+      - name: Write version report
+        run: |
+          echo "## Workflow Library Health" >> $GITHUB_STEP_SUMMARY
+          echo "Latest version: \`${{ inputs.latest-version }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "Scanned at: $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Workflow files in this repo" >> $GITHUB_STEP_SUMMARY
+          ls .github/workflows/ | while read f; do echo "- \`$f\`"; done >> $GITHUB_STEP_SUMMARY

@@ -1,0 +1,116 @@
+# ============================================================
+# REUSABLE WORKFLOW: Infracost — Terraform cost estimation on PR
+# Posts $/month diff comment so reviewers see cost impact before merge
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-infracost.yml@v1.0.0
+# ============================================================
+name: Reusable — Infracost (Terraform cost diff)
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: "Directory containing Terraform config"
+        required: false
+        type: string
+        default: "."
+      terraform-version:
+        description: "Terraform version"
+        required: false
+        type: string
+        default: "1.8.0"
+      var-file:
+        description: "Optional Terraform var file"
+        required: false
+        type: string
+        default: ""
+      fail-on-monthly-increase:
+        description: "Fail PR if monthly cost increases by more than $X (0 = never fail)"
+        required: false
+        type: number
+        default: 0
+      base-branch:
+        description: "Branch to diff against"
+        required: false
+        type: string
+        default: "main"
+    secrets:
+      INFRACOST_API_KEY:
+        description: "Infracost API key — register free at infracost.io"
+        required: true
+      AWS_ROLE_ARN:
+        required: false
+
+jobs:
+  infracost:
+    name: Infracost cost diff
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    env:
+      AWS_OIDC_ENABLED: ${{ secrets.AWS_ROLE_ARN != '' }}
+      TF_ROOT: ${{ inputs.working-directory }}
+
+    steps:
+      - name: Setup Infracost
+        uses: infracost/actions/setup@v3   # TODO: pin to SHA — https://github.com/infracost/actions
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+
+      # Generate cost baseline from base branch
+      - name: Checkout base branch
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+        with:
+          ref: ${{ inputs.base-branch }}
+
+      - name: Configure AWS credentials (OIDC)
+        if: env.AWS_OIDC_ENABLED == 'true'
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Generate baseline cost
+        run: |
+          infracost breakdown \
+            --path=${{ env.TF_ROOT }} \
+            ${{ inputs.var-file != '' && format('--terraform-var-file={0}', inputs.var-file) || '' }} \
+            --format=json \
+            --out-file=/tmp/infracost-base.json
+
+      # Diff against PR branch
+      - name: Checkout PR branch
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+        with:
+          clean: false
+
+      - name: Generate cost diff
+        run: |
+          infracost diff \
+            --path=${{ env.TF_ROOT }} \
+            ${{ inputs.var-file != '' && format('--terraform-var-file={0}', inputs.var-file) || '' }} \
+            --compare-to=/tmp/infracost-base.json \
+            --format=json \
+            --out-file=/tmp/infracost-diff.json
+
+      - name: Post cost comment to PR
+        if: github.event_name == 'pull_request'
+        run: |
+          infracost comment github \
+            --path=/tmp/infracost-diff.json \
+            --repo=${{ github.repository }} \
+            --pull-request=${{ github.event.pull_request.number }} \
+            --github-token=${{ secrets.GITHUB_TOKEN }} \
+            --behavior=update
+
+      - name: Enforce cost-increase budget
+        if: inputs.fail-on-monthly-increase > 0
+        run: |
+          DIFF=$(jq -r '.diffTotalMonthlyCost // 0' /tmp/infracost-diff.json)
+          BUDGET=${{ inputs.fail-on-monthly-increase }}
+          echo "Monthly cost diff: \$$DIFF (budget: \$$BUDGET)"
+          if awk -v d="$DIFF" -v b="$BUDGET" 'BEGIN { exit !(d > b) }'; then
+            echo "::error::Cost increase \$$DIFF exceeds budget \$$BUDGET/month"
+            exit 1
+          fi

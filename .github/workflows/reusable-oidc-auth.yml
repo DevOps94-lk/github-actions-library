@@ -1,0 +1,140 @@
+# ============================================================
+# REUSABLE WORKFLOW: Centralized OIDC cloud auth
+# Single source of truth for AWS / GCP / Azure federated login.
+# Eliminates copy-paste of OIDC config across deploy/terraform workflows.
+# Caller must declare:  permissions: id-token: write
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-oidc-auth.yml@v1.0.0
+# ============================================================
+name: Reusable — OIDC Auth (AWS / GCP / Azure)
+
+on:
+  workflow_call:
+    inputs:
+      cloud:
+        description: "Cloud provider: aws | gcp | azure"
+        required: true
+        type: string
+      # AWS
+      aws-role-arn:
+        description: "AWS IAM role ARN to assume"
+        required: false
+        type: string
+        default: ""
+      aws-region:
+        description: "AWS region"
+        required: false
+        type: string
+        default: "us-east-1"
+      aws-session-name:
+        description: "STS session name"
+        required: false
+        type: string
+        default: "gha-oidc-session"
+      # GCP
+      gcp-workload-identity-provider:
+        description: "GCP Workload Identity Provider e.g. projects/123/locations/global/workloadIdentityPools/gh-pool/providers/gh"
+        required: false
+        type: string
+        default: ""
+      gcp-service-account:
+        description: "GCP service account email to impersonate"
+        required: false
+        type: string
+        default: ""
+      # Azure
+      azure-client-id:
+        description: "Azure AD app (client) ID"
+        required: false
+        type: string
+        default: ""
+      azure-tenant-id:
+        description: "Azure tenant ID"
+        required: false
+        type: string
+        default: ""
+      azure-subscription-id:
+        description: "Azure subscription ID"
+        required: false
+        type: string
+        default: ""
+    outputs:
+      identity:
+        description: "Cloud identity that was assumed (echoed for downstream audit)"
+        value: ${{ jobs.oidc-login.outputs.identity }}
+
+jobs:
+  oidc-login:
+    name: OIDC login → ${{ inputs.cloud }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      identity: ${{ steps.whoami.outputs.identity }}
+
+    steps:
+      - name: Validate inputs
+        run: |
+          case "${{ inputs.cloud }}" in
+            aws)
+              [ -z "${{ inputs.aws-role-arn }}" ] && { echo "::error::aws-role-arn is required when cloud=aws"; exit 1; }
+              ;;
+            gcp)
+              if [ -z "${{ inputs.gcp-workload-identity-provider }}" ] || [ -z "${{ inputs.gcp-service-account }}" ]; then
+                echo "::error::gcp-workload-identity-provider and gcp-service-account are required when cloud=gcp"; exit 1
+              fi
+              ;;
+            azure)
+              if [ -z "${{ inputs.azure-client-id }}" ] || [ -z "${{ inputs.azure-tenant-id }}" ] || [ -z "${{ inputs.azure-subscription-id }}" ]; then
+                echo "::error::azure-client-id, azure-tenant-id, and azure-subscription-id are required when cloud=azure"; exit 1
+              fi
+              ;;
+            *) echo "::error::Unsupported cloud '${{ inputs.cloud }}' — must be aws | gcp | azure"; exit 1 ;;
+          esac
+
+      # ── AWS ───────────────────────────────────────────────
+      - name: AWS — configure credentials
+        if: inputs.cloud == 'aws'
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+          role-session-name: ${{ inputs.aws-session-name }}
+          mask-aws-account-id: true
+
+      # ── GCP ───────────────────────────────────────────────
+      - name: GCP — auth
+        if: inputs.cloud == 'gcp'
+        uses: google-github-actions/auth@v2   # TODO: pin to SHA — https://github.com/google-github-actions/auth
+        with:
+          workload_identity_provider: ${{ inputs.gcp-workload-identity-provider }}
+          service_account: ${{ inputs.gcp-service-account }}
+
+      # ── Azure ─────────────────────────────────────────────
+      - name: Azure — login
+        if: inputs.cloud == 'azure'
+        uses: azure/login@v2   # TODO: pin to SHA — https://github.com/Azure/login
+        with:
+          client-id: ${{ inputs.azure-client-id }}
+          tenant-id: ${{ inputs.azure-tenant-id }}
+          subscription-id: ${{ inputs.azure-subscription-id }}
+
+      # ── Verify & echo identity for downstream audit ──────
+      - name: Verify identity
+        id: whoami
+        run: |
+          case "${{ inputs.cloud }}" in
+            aws)
+              IDENTITY=$(aws sts get-caller-identity --query Arn --output text)
+              ;;
+            gcp)
+              IDENTITY=$(gcloud auth list --filter=status:ACTIVE --format="value(account)" | head -1)
+              ;;
+            azure)
+              IDENTITY=$(az account show --query user.name -o tsv)
+              ;;
+          esac
+          echo "Authenticated as: $IDENTITY"
+          echo "identity=$IDENTITY" >> $GITHUB_OUTPUT
+          echo "## OIDC Auth — ${{ inputs.cloud }}" >> $GITHUB_STEP_SUMMARY
+          echo "Identity: \`$IDENTITY\`" >> $GITHUB_STEP_SUMMARY

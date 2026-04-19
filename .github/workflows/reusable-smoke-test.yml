@@ -1,0 +1,125 @@
+# ============================================================
+# REUSABLE WORKFLOW: Smoke / E2E Tests Post-Deploy
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-smoke-test.yml@v1.0.0
+# ============================================================
+name: Reusable — Smoke & E2E Tests
+
+on:
+  workflow_call:
+    inputs:
+      base-url:
+        description: "URL of the deployed environment to test"
+        required: true
+        type: string
+      test-type:
+        description: "Test framework: playwright | cypress | curl"
+        required: false
+        type: string
+        default: "curl"
+      test-command:
+        description: "Custom test command (overrides default)"
+        required: false
+        type: string
+        default: ""
+      timeout-minutes:
+        description: "Test timeout in minutes"
+        required: false
+        type: number
+        default: 10
+      environment:
+        description: "Environment being tested"
+        required: false
+        type: string
+        default: "staging"
+    secrets:
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  smoke-test:
+    name: Smoke Tests — ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    env:
+      SLACK_ENABLED: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Wait for deployment to stabilize
+        run: sleep 30
+
+      # ── Basic curl smoke tests ─────────────────────────────
+      - name: Curl — health check
+        if: inputs.test-type == 'curl'
+        run: |
+          echo "Testing: ${{ inputs.base-url }}"
+          for ENDPOINT in / /health /api/health; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              --max-time 10 \
+              "${{ inputs.base-url }}${ENDPOINT}" || echo "000")
+            echo "GET ${ENDPOINT} → HTTP ${STATUS}"
+            if [[ "$STATUS" =~ ^(200|201|204|301|302)$ ]]; then
+              echo "  PASS"
+            elif [ "$STATUS" = "404" ]; then
+              echo "  SKIP (not found)"
+            else
+              echo "  FAIL — unexpected status $STATUS"
+              exit 1
+            fi
+          done
+
+      # ── Playwright ─────────────────────────────────────────
+      - name: Setup Node.js for Playwright
+        if: inputs.test-type == 'playwright'
+        uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: "20"
+
+      - name: Playwright — install & run
+        if: inputs.test-type == 'playwright'
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          if [ -n "${{ inputs.test-command }}" ]; then
+            BASE_URL=${{ inputs.base-url }} ${{ inputs.test-command }}
+          else
+            BASE_URL=${{ inputs.base-url }} npx playwright test --reporter=html
+          fi
+        env:
+          BASE_URL: ${{ inputs.base-url }}
+
+      - name: Upload Playwright report
+        if: inputs.test-type == 'playwright' && always()
+        uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        with:
+          name: playwright-report-${{ github.sha }}
+          path: playwright-report/
+          retention-days: 14
+
+      # ── Cypress ────────────────────────────────────────────
+      - name: Cypress — run E2E tests
+        if: inputs.test-type == 'cypress'
+        uses: cypress-io/github-action@v6
+        with:
+          config: baseUrl=${{ inputs.base-url }}
+          browser: chrome
+          headless: true
+
+      - name: Upload Cypress screenshots on failure
+        if: inputs.test-type == 'cypress' && failure()
+        uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        with:
+          name: cypress-screenshots-${{ github.sha }}
+          path: cypress/screenshots/
+
+      - name: Notify Slack on smoke test failure
+        if: failure() && env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {"text": ":x: *Smoke tests FAILED* for ${{ inputs.environment }} (${{ inputs.base-url }}). Consider rollback. <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View logs>"}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

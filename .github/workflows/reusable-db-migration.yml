@@ -1,0 +1,199 @@
+# ============================================================
+# REUSABLE WORKFLOW: Database migration with safety gates
+# Supports: flyway | liquibase | golang-migrate | django | rails | alembic
+# Production safety: dry-run, destructive-op detection, version recording, rollback hint
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-db-migration.yml@v1.0.0
+# ============================================================
+name: Reusable — Database Migration
+
+on:
+  workflow_call:
+    inputs:
+      migration-tool:
+        description: "Tool: flyway | liquibase | golang-migrate | django | rails | alembic"
+        required: true
+        type: string
+      migrations-path:
+        description: "Path to migration files"
+        required: false
+        type: string
+        default: "./migrations"
+      environment:
+        description: "Target env: staging | production"
+        required: true
+        type: string
+      dry-run-only:
+        description: "Show planned migrations but do not apply (use for PR preview)"
+        required: false
+        type: boolean
+        default: false
+      block-destructive:
+        description: "Fail if migration contains DROP/TRUNCATE/ALTER...DROP without explicit approval label"
+        required: false
+        type: boolean
+        default: true
+      destructive-approval-label:
+        description: "PR label that authorizes destructive migrations"
+        required: false
+        type: string
+        default: "destructive-migration-approved"
+      migration-timeout-seconds:
+        description: "Per-migration timeout (statement_timeout)"
+        required: false
+        type: number
+        default: 300
+    secrets:
+      DATABASE_URL:
+        description: "Connection string e.g. postgres://user:pass@host:5432/db"
+        required: true
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  migrate:
+    name: DB Migration (${{ inputs.migration-tool }} → ${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}   # approval gate via GitHub Environments
+    timeout-minutes: 30
+    env:
+      SLACK_ENABLED: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      # ── Safety gate: scan for destructive ops ─────────────
+      - name: Scan migrations for destructive operations
+        id: scan
+        if: inputs.block-destructive
+        run: |
+          echo "Scanning ${{ inputs.migrations-path }} for destructive SQL..."
+          PATTERN='(DROP[[:space:]]+(TABLE|COLUMN|DATABASE|SCHEMA|INDEX))|TRUNCATE|ALTER[[:space:]]+TABLE.*DROP[[:space:]]+COLUMN'
+          MATCHES=$(grep -riE "$PATTERN" "${{ inputs.migrations-path }}" 2>/dev/null || true)
+
+          if [ -z "$MATCHES" ]; then
+            echo "destructive=false" >> $GITHUB_OUTPUT
+            echo "No destructive operations detected."
+            exit 0
+          fi
+
+          echo "destructive=true" >> $GITHUB_OUTPUT
+          echo "::warning::Destructive operations detected:"
+          echo "$MATCHES"
+
+          # On PRs, look for approval label
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            LABELS='${{ toJSON(github.event.pull_request.labels.*.name) }}'
+            if echo "$LABELS" | grep -q '"${{ inputs.destructive-approval-label }}"'; then
+              echo "Approval label '${{ inputs.destructive-approval-label }}' present — proceeding."
+            else
+              echo "::error::Destructive migration requires PR label '${{ inputs.destructive-approval-label }}'"
+              exit 1
+            fi
+          fi
+
+      # ── Tool-specific setup + dry-run + apply ─────────────
+      - name: Setup Flyway
+        if: inputs.migration-tool == 'flyway'
+        run: |
+          curl -L -o /tmp/flyway.tar.gz \
+            https://repo1.maven.org/maven2/org/flywaydb/flyway-commandline/10.10.0/flyway-commandline-10.10.0-linux-x64.tar.gz
+          tar -xzf /tmp/flyway.tar.gz -C /tmp
+          sudo ln -sf /tmp/flyway-10.10.0/flyway /usr/local/bin/flyway
+          flyway --version
+
+      - name: Flyway — info (dry-run)
+        if: inputs.migration-tool == 'flyway'
+        env:
+          FLYWAY_URL: ${{ secrets.DATABASE_URL }}
+        run: flyway -locations=filesystem:${{ inputs.migrations-path }} info
+
+      - name: Flyway — migrate
+        if: inputs.migration-tool == 'flyway' && !inputs.dry-run-only
+        env:
+          FLYWAY_URL: ${{ secrets.DATABASE_URL }}
+        run: flyway -locations=filesystem:${{ inputs.migrations-path }} migrate
+
+      - name: Setup golang-migrate
+        if: inputs.migration-tool == 'golang-migrate'
+        run: |
+          curl -L https://github.com/golang-migrate/migrate/releases/download/v4.17.0/migrate.linux-amd64.tar.gz \
+            | tar xz -C /tmp
+          sudo mv /tmp/migrate /usr/local/bin/migrate
+          migrate -version
+
+      - name: golang-migrate — show pending
+        if: inputs.migration-tool == 'golang-migrate'
+        env:
+          DB_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          CURRENT=$(migrate -path ${{ inputs.migrations-path }} -database "$DB_URL" version 2>&1 || echo "none")
+          echo "Current schema version: $CURRENT"
+          ls -la ${{ inputs.migrations-path }}
+
+      - name: golang-migrate — apply
+        if: inputs.migration-tool == 'golang-migrate' && !inputs.dry-run-only
+        env:
+          DB_URL: ${{ secrets.DATABASE_URL }}
+        run: migrate -path ${{ inputs.migrations-path }} -database "$DB_URL" up
+
+      - name: Django migrate
+        if: inputs.migration-tool == 'django'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          pip install -r requirements.txt --quiet
+          python manage.py showmigrations --plan
+          if [ "${{ inputs.dry-run-only }}" != "true" ]; then
+            python manage.py migrate --noinput
+          fi
+
+      - name: Rails db:migrate
+        if: inputs.migration-tool == 'rails'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          RAILS_ENV: ${{ inputs.environment }}
+        run: |
+          bundle install --quiet
+          bundle exec rails db:migrate:status
+          if [ "${{ inputs.dry-run-only }}" != "true" ]; then
+            bundle exec rails db:migrate
+          fi
+
+      - name: Alembic upgrade
+        if: inputs.migration-tool == 'alembic'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          pip install alembic --quiet
+          alembic current
+          alembic history --indicate-current
+          if [ "${{ inputs.dry-run-only }}" != "true" ]; then
+            alembic upgrade head
+          fi
+
+      # ── Audit trail ───────────────────────────────────────
+      - name: Record migration in step summary
+        if: always()
+        run: |
+          echo "## DB Migration: ${{ inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| Tool | \`${{ inputs.migration-tool }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Environment | \`${{ inputs.environment }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Dry-run | \`${{ inputs.dry-run-only }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Destructive | \`${{ steps.scan.outputs.destructive || 'unknown' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Triggered by | \`${{ github.actor }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Commit | \`${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Time | $(date -u) |" >> $GITHUB_STEP_SUMMARY
+
+      - name: Notify Slack on failure
+        if: failure() && env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {"text": ":rotating_light: *DB MIGRATION FAILED* — ${{ inputs.migration-tool }} → ${{ inputs.environment }}\nDO NOT auto-deploy app code; investigate before retry. <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View logs>"}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

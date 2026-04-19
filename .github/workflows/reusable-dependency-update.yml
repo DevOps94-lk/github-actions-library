@@ -1,0 +1,78 @@
+# ============================================================
+# REUSABLE WORKFLOW: Dependency Auto-Update (Dependabot config)
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-dependency-update.yml@v1.0.0
+# ============================================================
+name: Reusable — Dependency Auto-Merge
+
+on:
+  workflow_call:
+    inputs:
+      auto-merge-patch:
+        description: "Auto-merge patch-level dependency updates if CI passes"
+        required: false
+        type: boolean
+        default: true
+      auto-merge-minor:
+        description: "Auto-merge minor-level updates (use with caution)"
+        required: false
+        type: boolean
+        default: false
+      require-all-checks:
+        description: "Require all CI checks to pass before auto-merge"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  auto-merge-dependabot:
+    name: Auto-Merge Dependabot PRs
+    runs-on: ubuntu-latest
+    if: github.actor == 'dependabot[bot]'
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Fetch Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@dbb049abf0d677abbd7f7eee0375145b417fdd34 # v2.2.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log update type
+        run: |
+          echo "Package: ${{ steps.meta.outputs.dependency-names }}"
+          echo "Update type: ${{ steps.meta.outputs.update-type }}"
+          echo "Previous version: ${{ steps.meta.outputs.previous-version }}"
+          echo "New version: ${{ steps.meta.outputs.new-version }}"
+
+      - name: Auto-approve patch updates
+        if: |
+          inputs.auto-merge-patch &&
+          (steps.meta.outputs.update-type == 'version-update:semver-patch' ||
+           steps.meta.outputs.update-type == 'version-update:semver-minor' && inputs.auto-merge-minor)
+        run: gh pr review --approve "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Auto-merge patch updates
+        if: |
+          inputs.auto-merge-patch &&
+          (steps.meta.outputs.update-type == 'version-update:semver-patch' ||
+           steps.meta.outputs.update-type == 'version-update:semver-minor' && inputs.auto-merge-minor)
+        run: |
+          gh pr merge --auto --squash "$PR_URL"
+          echo "Auto-merge enabled for ${{ steps.meta.outputs.dependency-names }} (${{ steps.meta.outputs.update-type }})"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Label major updates for manual review
+        if: steps.meta.outputs.update-type == 'version-update:semver-major'
+        run: |
+          gh pr edit "$PR_URL" --add-label "major-update,needs-review"
+          echo "Major update — requires manual review"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

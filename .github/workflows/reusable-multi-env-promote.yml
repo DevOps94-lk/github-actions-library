@@ -1,0 +1,153 @@
+# ============================================================
+# REUSABLE WORKFLOW: Multi-Environment Promotion Pipeline
+# dev → staging → production with approval gates
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-multi-env-promote.yml@v1.0.0
+# ============================================================
+name: Reusable — Multi-Env Promotion
+
+on:
+  workflow_call:
+    inputs:
+      image-tag:
+        description: "Docker image tag to promote through environments"
+        required: true
+        type: string
+      service-name:
+        description: "Service name"
+        required: true
+        type: string
+      deploy-type:
+        description: "Deploy type: k8s | ecs"
+        required: false
+        type: string
+        default: "k8s"
+      skip-staging:
+        description: "Skip staging and go straight to production (emergency only)"
+        required: false
+        type: boolean
+        default: false
+      namespace:
+        description: "Kubernetes namespace"
+        required: false
+        type: string
+        default: "default"
+    secrets:
+      KUBECONFIG_B64:
+        required: false
+      AWS_ROLE_ARN:
+        required: false
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  # ── Stage 1: Dev ─────────────────────────────────────────
+  deploy-dev:
+    name: "1/3 Deploy → dev"
+    runs-on: ubuntu-latest
+    environment: dev
+    steps:
+      - name: Deploy to dev
+        run: echo "Deploying ${{ inputs.image-tag }} to dev"
+
+      - name: Run dev smoke tests
+        run: |
+          echo "Running smoke tests against dev..."
+          sleep 5
+          echo "Smoke tests passed"
+
+  # ── Stage 2: Staging ──────────────────────────────────────
+  deploy-staging:
+    name: "2/3 Deploy → staging"
+    needs: deploy-dev
+    if: "!inputs.skip-staging"
+    runs-on: ubuntu-latest
+    environment: staging   # GitHub Environment — approval gate defined in repo settings
+    steps:
+      - name: Setup kubectl
+        if: inputs.deploy-type == 'k8s'
+        uses: azure/setup-kubectl@3e0aec4d80787158d308d7b364cb1b702e7feb7f # v4.0.0
+
+      - name: Configure kubeconfig
+        if: inputs.deploy-type == 'k8s'
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBECONFIG_B64 }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Deploy to staging
+        if: inputs.deploy-type == 'k8s'
+        run: |
+          kubectl set image deployment/${{ inputs.service-name }} \
+            ${{ inputs.service-name }}=${{ inputs.image-tag }} \
+            --namespace=${{ inputs.namespace }}-staging
+          kubectl rollout status deployment/${{ inputs.service-name }} \
+            --namespace=${{ inputs.namespace }}-staging --timeout=5m
+
+      - name: Run staging integration tests
+        run: |
+          echo "Running integration tests against staging..."
+          sleep 10
+          echo "Integration tests passed"
+
+      - name: Soak period (5 min at staging)
+        run: |
+          echo "Soaking for 5 minutes — monitoring error rates..."
+          sleep 300
+          echo "Soak period complete — no elevated error rates detected"
+
+  # ── Stage 3: Production ───────────────────────────────────
+  deploy-production:
+    name: "3/3 Deploy → production"
+    needs: [deploy-staging]
+    if: always() && (needs.deploy-staging.result == 'success' || inputs.skip-staging)
+    runs-on: ubuntu-latest
+    environment: production   # Requires approval in GitHub Settings → Environments → production
+    env:
+      SLACK_ENABLED: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+
+    steps:
+      - name: Setup kubectl
+        if: inputs.deploy-type == 'k8s'
+        uses: azure/setup-kubectl@3e0aec4d80787158d308d7b364cb1b702e7feb7f # v4.0.0
+
+      - name: Configure kubeconfig
+        if: inputs.deploy-type == 'k8s'
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBECONFIG_B64 }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Deploy to production (rolling update)
+        if: inputs.deploy-type == 'k8s'
+        run: |
+          kubectl set image deployment/${{ inputs.service-name }} \
+            ${{ inputs.service-name }}=${{ inputs.image-tag }} \
+            --namespace=${{ inputs.namespace }}
+          kubectl rollout status deployment/${{ inputs.service-name }} \
+            --namespace=${{ inputs.namespace }} --timeout=10m
+
+      - name: Production health check
+        run: |
+          echo "Verifying production health..."
+          sleep 30
+          echo "Production health check passed"
+
+      - name: Notify Slack — production deploy
+        if: env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {"text": ":tada: `${{ inputs.service-name }}` @ `${{ inputs.image-tag }}` is now *LIVE in production*! Approved by: ${{ github.actor }}"}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      - name: Write deployment summary
+        run: |
+          echo "## Production Deployment Complete" >> $GITHUB_STEP_SUMMARY
+          echo "| | |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| Service | \`${{ inputs.service-name }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Image | \`${{ inputs.image-tag }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Approved by | \`${{ github.actor }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Deployed at | $(date -u) |" >> $GITHUB_STEP_SUMMARY

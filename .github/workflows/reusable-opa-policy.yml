@@ -1,0 +1,58 @@
+# ============================================================
+# REUSABLE WORKFLOW: OPA / Checkov IaC Policy Check
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-opa-policy.yml@v1.0.0
+# ============================================================
+name: Reusable — IaC Policy Check (Checkov)
+
+on:
+  workflow_call:
+    inputs:
+      directory:
+        description: "Directory to scan (Terraform, K8s, Dockerfile, etc.)"
+        required: false
+        type: string
+        default: "."
+      framework:
+        description: "Framework: terraform | kubernetes | dockerfile | all"
+        required: false
+        type: string
+        default: "terraform"
+      skip-checks:
+        description: "Comma-separated check IDs to skip e.g. CKV_AWS_1,CKV_AWS_2"
+        required: false
+        type: string
+        default: ""
+      soft-fail:
+        description: "Warn but don't fail CI (for informational scans)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  opa-policy:
+    name: IaC Policy Check (${{ inputs.framework }})
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Checkov IaC scan
+        uses: bridgecrewio/checkov-action@f0e32cf4ef77e78f388f8c1a1a69e0e25a7ba49e # v12.2830.0
+        with:
+          directory: ${{ inputs.directory }}
+          framework: ${{ inputs.framework }}
+          skip_check: ${{ inputs.skip-checks }}
+          soft_fail: ${{ inputs.soft-fail }}
+          output_format: cli,sarif
+          output_file_path: console,checkov-results.sarif
+          quiet: false
+
+      - name: Upload Checkov SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@1b1aada464948af03b950897e5eb522f92603cc2 # v3.24.9
+        with:
+          sarif_file: checkov-results.sarif

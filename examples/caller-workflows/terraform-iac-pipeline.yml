@@ -1,0 +1,94 @@
+# ============================================================
+# EXAMPLE: Full IaC pipeline for a Terraform project
+# Copy this to your infra repo → .github/workflows/terraform.yml
+# ============================================================
+name: Terraform IaC Pipeline
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**.tf"
+      - "**.tfvars"
+  pull_request:
+    branches: [main]
+    paths:
+      - "**.tf"
+      - "**.tfvars"
+  schedule:
+    - cron: "0 6 * * *"   # Drift detection — runs daily at 06:00 UTC
+
+jobs:
+  # ── IaC Policy Check (every PR) ───────────────────────────
+  policy:
+    if: github.event_name == 'pull_request'
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-helm-opa.yml@v1.0.0
+    with:
+      directory: .
+      framework: terraform
+      skip-checks: "CKV_AWS_8"   # Example: skip if intentionally not using IMDSv2
+
+  # ── Plan (on PR) ───────────────────────────────────────────
+  plan-staging:
+    if: github.event_name == 'pull_request'
+    needs: policy
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-terraform-plan.yml@v1.0.0
+    with:
+      environment: staging
+      working-directory: environments/staging
+      var-file: env/staging.tfvars
+      post-plan-comment: true
+    secrets: inherit
+
+  plan-production:
+    if: github.event_name == 'pull_request'
+    needs: policy
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-terraform-plan.yml@v1.0.0
+    with:
+      environment: production
+      working-directory: environments/production
+      var-file: env/production.tfvars
+      post-plan-comment: true
+    secrets: inherit
+
+  # ── Apply Staging (on merge to main) ──────────────────────
+  apply-staging:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-terraform-apply-drift.yml@v1.0.0
+    with:
+      environment: staging
+      working-directory: environments/staging
+      var-file: env/staging.tfvars
+    secrets: inherit
+
+  # ── Apply Production (requires manual approval) ───────────
+  apply-production:
+    needs: apply-staging
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-terraform-apply-drift.yml@v1.0.0
+    with:
+      environment: production   # GitHub Environment with required reviewers
+      working-directory: environments/production
+      var-file: env/production.tfvars
+    secrets: inherit
+
+  # ── Drift Detection (scheduled) ───────────────────────────
+  drift-staging:
+    if: github.event_name == 'schedule'
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-terraform-apply-drift.yml@v1.0.0
+    with:
+      environment: staging
+      working-directory: environments/staging
+      var-file: env/staging.tfvars
+      open-issue-on-drift: true
+    secrets: inherit
+
+  drift-production:
+    if: github.event_name == 'schedule'
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-terraform-apply-drift.yml@v1.0.0
+    with:
+      environment: production
+      working-directory: environments/production
+      var-file: env/production.tfvars
+      open-issue-on-drift: true
+    secrets: inherit

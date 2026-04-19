@@ -1,0 +1,124 @@
+# ============================================================
+# REUSABLE WORKFLOW: Cosign keyless image signing + SLSA attestation
+# Closes the supply-chain loop after reusable-docker-build.yml
+# Verify at deploy time: cosign verify --certificate-identity-regexp ...
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-cosign-sign.yml@v1.0.0
+# ============================================================
+name: Reusable — Cosign Sign & Attest
+
+on:
+  workflow_call:
+    inputs:
+      image-ref:
+        description: "Full image reference incl. registry e.g. ghcr.io/org/app@sha256:..."
+        required: true
+        type: string
+      registry:
+        description: "Container registry (for login)"
+        required: false
+        type: string
+        default: "ghcr.io"
+      sbom-path:
+        description: "Path to SBOM file to attach as attestation (optional)"
+        required: false
+        type: string
+        default: ""
+      attest-provenance:
+        description: "Generate SLSA provenance attestation"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  cosign-sign:
+    name: Cosign Sign & Attest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write   # required for keyless OIDC signing via Sigstore
+
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3   # TODO: pin to SHA — https://github.com/sigstore/cosign-installer
+        with:
+          cosign-release: "v2.2.4"
+
+      - name: Login to registry
+        uses: docker/login-action@343f7c4344506bcbf9b4de18042ae17996df046d # v3.0.0
+        with:
+          registry: ${{ inputs.registry }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify image is digest-pinned
+        run: |
+          if [[ "${{ inputs.image-ref }}" != *"@sha256:"* ]]; then
+            echo "::error::image-ref must include a digest (e.g. ghcr.io/org/app@sha256:...) — never sign by tag"
+            exit 1
+          fi
+
+      - name: Cosign keyless sign
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          cosign sign --yes "${{ inputs.image-ref }}"
+          echo "Signed: ${{ inputs.image-ref }}"
+          echo ""
+          echo "Verify with:"
+          echo "  cosign verify ${{ inputs.image-ref }} \\"
+          echo "    --certificate-identity-regexp 'https://github.com/${{ github.repository_owner }}/.+' \\"
+          echo "    --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+
+      - name: Attach SBOM attestation
+        if: inputs.sbom-path != ''
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          if [ ! -f "${{ inputs.sbom-path }}" ]; then
+            echo "::warning::SBOM file ${{ inputs.sbom-path }} not found — skipping"
+            exit 0
+          fi
+          cosign attest --yes \
+            --predicate "${{ inputs.sbom-path }}" \
+            --type spdxjson \
+            "${{ inputs.image-ref }}"
+
+      - name: Generate SLSA provenance attestation
+        if: inputs.attest-provenance
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          cat > /tmp/provenance.json <<EOF
+          {
+            "buildType": "https://github.com/Attestations/GitHubActionsWorkflow@v1",
+            "builder": { "id": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" },
+            "invocation": {
+              "configSource": {
+                "uri": "git+${{ github.server_url }}/${{ github.repository }}@${{ github.ref }}",
+                "digest": { "sha1": "${{ github.sha }}" },
+                "entryPoint": "${{ github.workflow }}"
+              }
+            },
+            "metadata": {
+              "buildInvocationId": "${{ github.run_id }}",
+              "completeness": { "parameters": true, "environment": false, "materials": false },
+              "reproducible": false
+            }
+          }
+          EOF
+          cosign attest --yes \
+            --predicate /tmp/provenance.json \
+            --type slsaprovenance \
+            "${{ inputs.image-ref }}"
+
+      - name: Write signing summary
+        run: |
+          echo "## Image Signed & Attested" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| Image | \`${{ inputs.image-ref }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| SBOM attached | \`${{ inputs.sbom-path != '' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| SLSA provenance | \`${{ inputs.attest-provenance }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Transparency log | https://search.sigstore.dev/?hash=$(echo -n '${{ inputs.image-ref }}' | cut -d'@' -f2) |" >> $GITHUB_STEP_SUMMARY

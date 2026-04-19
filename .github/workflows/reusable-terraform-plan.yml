@@ -1,0 +1,174 @@
+# ============================================================
+# REUSABLE WORKFLOW: Terraform Plan (on Pull Request)
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-terraform-plan.yml@v1.0.0
+# ============================================================
+name: Reusable — Terraform Plan
+
+on:
+  workflow_call:
+    inputs:
+      terraform-version:
+        description: "Terraform version"
+        required: false
+        type: string
+        default: "1.8.0"
+      working-directory:
+        description: "Directory containing Terraform config"
+        required: false
+        type: string
+        default: "."
+      environment:
+        description: "Target environment: dev | staging | production"
+        required: true
+        type: string
+      aws-region:
+        description: "AWS region"
+        required: false
+        type: string
+        default: "us-east-1"
+      backend-config:
+        description: "Extra backend config args e.g. -backend-config=env/prod.tfbackend"
+        required: false
+        type: string
+        default: ""
+      var-file:
+        description: "Terraform var file e.g. env/prod.tfvars"
+        required: false
+        type: string
+        default: ""
+      post-plan-comment:
+        description: "Post plan output as PR comment"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      AWS_ROLE_ARN:
+        required: false
+      GCP_WORKLOAD_IDENTITY_PROVIDER:
+        required: false
+      GCP_SERVICE_ACCOUNT:
+        required: false
+      TF_API_TOKEN:
+        required: false
+
+jobs:
+  terraform-plan:
+    name: Terraform Plan (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    concurrency:
+      group: terraform-${{ inputs.environment }}-plan
+      cancel-in-progress: true
+    env:
+      AWS_OIDC_ENABLED: ${{ secrets.AWS_ROLE_ARN != '' }}
+
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@a1502cd9e758c50496cc9ac5308c4843bcd56d36 # v3.0.0
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          cli_config_credentials_token: ${{ secrets.TF_API_TOKEN }}
+
+      - name: Configure AWS credentials (OIDC — no static keys)
+        if: env.AWS_OIDC_ENABLED == 'true'
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Terraform Format check
+        id: fmt
+        run: terraform fmt -check -recursive
+        continue-on-error: true
+
+      - name: Terraform Init
+        id: init
+        run: terraform init -input=false ${{ inputs.backend-config }}
+
+      - name: Terraform Validate
+        id: validate
+        run: terraform validate -no-color
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          VAR_FILE_ARG=""
+          if [ -n "${{ inputs.var-file }}" ]; then
+            VAR_FILE_ARG="-var-file=${{ inputs.var-file }}"
+          fi
+          terraform plan -no-color -input=false $VAR_FILE_ARG -out=tfplan 2>&1 | tee plan-output.txt
+          echo "exit-code=${PIPESTATUS[0]}" >> $GITHUB_OUTPUT
+        continue-on-error: true
+
+      - name: Upload Terraform plan
+        uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        with:
+          name: tfplan-${{ inputs.environment }}-${{ github.sha }}
+          path: |
+            ${{ inputs.working-directory }}/tfplan
+            ${{ inputs.working-directory }}/plan-output.txt
+          retention-days: 7
+
+      - name: Post plan as PR comment
+        if: inputs.post-plan-comment && github.event_name == 'pull_request'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const planOutput = fs.readFileSync('${{ inputs.working-directory }}/plan-output.txt', 'utf8');
+            const maxLength = 60000;
+            const truncated = planOutput.length > maxLength
+              ? planOutput.substring(0, maxLength) + '\n...[TRUNCATED]'
+              : planOutput;
+
+            const body = `## Terraform Plan — \`${{ inputs.environment }}\`
+
+            | Step | Result |
+            |------|--------|
+            | Format | \`${{ steps.fmt.outcome }}\` |
+            | Init | \`${{ steps.init.outcome }}\` |
+            | Validate | \`${{ steps.validate.outcome }}\` |
+            | Plan | \`${{ steps.plan.outcome }}\` |
+
+            <details><summary>Show Plan</summary>
+
+            \`\`\`terraform
+            ${truncated}
+            \`\`\`
+
+            </details>
+
+            *Triggered by @${{ github.actor }} — commit \`${{ github.sha }}\`*`;
+
+            // Delete old plan comments and post fresh one
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number
+            });
+            for (const c of comments) {
+              if (c.user.login === 'github-actions[bot]' && c.body.includes('Terraform Plan')) {
+                await github.rest.issues.deleteComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  comment_id: c.id
+                });
+              }
+            }
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number, body
+            });
+
+      - name: Fail if plan failed
+        if: steps.plan.outputs.exit-code != '0'
+        run: exit 1

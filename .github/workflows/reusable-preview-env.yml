@@ -1,0 +1,182 @@
+# ============================================================
+# REUSABLE WORKFLOW: Ephemeral Preview Environment per PR
+# Spins up a per-PR namespace + URL on open/sync, tears down on close
+# Caller should set: on: pull_request: types: [opened, synchronize, reopened, closed]
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-preview-env.yml@v1.0.0
+# ============================================================
+name: Reusable — PR Preview Environment
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: "Service / Helm release name"
+        required: true
+        type: string
+      image-tag:
+        description: "Docker image tag to deploy (usually sha-${{ github.sha }})"
+        required: true
+        type: string
+      chart-path:
+        description: "Path to Helm chart"
+        required: false
+        type: string
+        default: "./deploy/chart"
+      namespace-prefix:
+        description: "K8s namespace prefix (final namespace = <prefix>-pr-<number>)"
+        required: false
+        type: string
+        default: "preview"
+      preview-domain:
+        description: "Wildcard domain (final URL = pr-<number>.<domain>)"
+        required: true
+        type: string
+      ttl-hours:
+        description: "Auto-delete after N hours of inactivity (handled by reaper job)"
+        required: false
+        type: number
+        default: 72
+    secrets:
+      KUBECONFIG_B64:
+        required: true
+      GITHUB_TOKEN_PAT:
+        description: "Token with PR comment perms (defaults to GITHUB_TOKEN)"
+        required: false
+
+jobs:
+  # ── Tear down preview when PR closed ─────────────────────
+  teardown:
+    if: github.event.action == 'closed'
+    name: Tear down preview
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@3e0aec4d80787158d308d7b364cb1b702e7feb7f # v4.0.0
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBECONFIG_B64 }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Delete preview namespace
+        run: |
+          NS="${{ inputs.namespace-prefix }}-pr-${{ github.event.pull_request.number }}"
+          echo "Deleting namespace: $NS"
+          kubectl delete namespace "$NS" --ignore-not-found --wait=false
+
+      - name: Comment on PR
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN_PAT || secrets.GITHUB_TOKEN }}
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `🧹 Preview environment torn down — namespace \`${{ inputs.namespace-prefix }}-pr-${{ github.event.pull_request.number }}\` deleted.`
+            });
+
+  # ── Deploy / update preview ─────────────────────────────
+  deploy:
+    if: github.event.action != 'closed'
+    name: Deploy preview
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@3e0aec4d80787158d308d7b364cb1b702e7feb7f # v4.0.0
+
+      - name: Setup Helm
+        uses: azure/setup-helm@fe7b79cd5ee1e45176fcad797de68ecaf3ca4814 # v4.2.0
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBECONFIG_B64 }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Compute preview identity
+        id: identity
+        run: |
+          PR=${{ github.event.pull_request.number }}
+          echo "namespace=${{ inputs.namespace-prefix }}-pr-${PR}" >> $GITHUB_OUTPUT
+          echo "host=pr-${PR}.${{ inputs.preview-domain }}" >> $GITHUB_OUTPUT
+          echo "url=https://pr-${PR}.${{ inputs.preview-domain }}" >> $GITHUB_OUTPUT
+          # ISO timestamp for TTL reaper
+          TTL_AT=$(date -u -d "+${{ inputs.ttl-hours }} hours" +"%Y-%m-%dT%H:%M:%SZ")
+          echo "ttl-at=$TTL_AT" >> $GITHUB_OUTPUT
+
+      - name: Create namespace with TTL annotation
+        run: |
+          kubectl create namespace ${{ steps.identity.outputs.namespace }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl annotate namespace ${{ steps.identity.outputs.namespace }} \
+            preview/ttl-at='${{ steps.identity.outputs.ttl-at }}' \
+            preview/pr-number='${{ github.event.pull_request.number }}' \
+            preview/repo='${{ github.repository }}' \
+            --overwrite
+
+      - name: Helm upgrade --install
+        run: |
+          helm upgrade --install ${{ inputs.service-name }} ${{ inputs.chart-path }} \
+            --namespace ${{ steps.identity.outputs.namespace }} \
+            --set image.tag=${{ inputs.image-tag }} \
+            --set ingress.host=${{ steps.identity.outputs.host }} \
+            --set ingress.enabled=true \
+            --wait --timeout=5m
+
+      - name: Wait for ingress
+        run: |
+          echo "Waiting up to 2 min for ${{ steps.identity.outputs.url }} to respond..."
+          for i in {1..24}; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ steps.identity.outputs.url }}" || echo "000")
+            if [[ "$STATUS" =~ ^(200|301|302)$ ]]; then
+              echo "Preview is live (HTTP $STATUS)"
+              exit 0
+            fi
+            echo "Attempt $i/24: HTTP $STATUS"
+            sleep 5
+          done
+          echo "::warning::Preview did not respond within 2 min — may still be starting"
+
+      - name: Upsert PR comment with preview link
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN_PAT || secrets.GITHUB_TOKEN }}
+          script: |
+            const marker = '<!-- preview-env-comment -->';
+            const body = `${marker}
+            ## 🚀 Preview environment ready
+
+            | | |
+            |---|---|
+            | URL | ${{ steps.identity.outputs.url }} |
+            | Namespace | \`${{ steps.identity.outputs.namespace }}\` |
+            | Image | \`${{ inputs.image-tag }}\` |
+            | TTL | ${{ steps.identity.outputs.ttl-at }} |
+
+            Updates on every push. Auto-deletes when PR closes.`;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                comment_id: existing.id, body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.issue.number, body
+              });
+            }

@@ -1,0 +1,80 @@
+# ============================================================
+# REUSABLE WORKFLOW: PR Auto-Labeler & Reviewer Assignment
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-pr-labeler.yml@v1.0.0
+# ============================================================
+name: Reusable — PR Labeler & Reviewer
+
+on:
+  workflow_call:
+    inputs:
+      label-config-path:
+        description: "Path to labeler config file"
+        required: false
+        type: string
+        default: ".github/labeler.yml"
+      sync-labels:
+        description: "Sync labels to repo (remove old labels)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  label-pr:
+    name: Label PR & Assign Reviewers
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Label PR by changed paths
+        uses: actions/labeler@8558fd74291d67161a8a6ce1a9c11585e721b916 # v5.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          configuration-path: ${{ inputs.label-config-path }}
+          sync-labels: ${{ inputs.sync-labels }}
+
+      - name: Add size label
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number
+            });
+            const additions = pr.additions + pr.deletions;
+            let sizeLabel = 'size/XS';
+            if (additions > 500) sizeLabel = 'size/XL';
+            else if (additions > 200) sizeLabel = 'size/L';
+            else if (additions > 100) sizeLabel = 'size/M';
+            else if (additions > 30)  sizeLabel = 'size/S';
+
+            // Ensure label exists
+            try {
+              await github.rest.issues.createLabel({
+                owner: context.repo.owner, repo: context.repo.repo,
+                name: sizeLabel, color: 'ededed'
+              });
+            } catch {}
+
+            // Remove old size labels
+            const { data: labels } = await github.rest.issues.listLabelsOnIssue({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number
+            });
+            for (const l of labels) {
+              if (l.name.startsWith('size/') && l.name !== sizeLabel) {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: context.issue.number, name: l.name
+                });
+              }
+            }
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number, labels: [sizeLabel]
+            });

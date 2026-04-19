@@ -1,0 +1,139 @@
+# ============================================================
+# REUSABLE WORKFLOW: Terraform Drift Detection (Scheduled)
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-terraform-drift.yml@v1.0.0
+# ============================================================
+name: Reusable — Terraform Drift Detection
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        required: false
+        type: string
+        default: "."
+      environment:
+        required: true
+        type: string
+      aws-region:
+        required: false
+        type: string
+        default: "us-east-1"
+      var-file:
+        required: false
+        type: string
+        default: ""
+      open-issue-on-drift:
+        description: "Create a GitHub Issue when drift is detected"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      AWS_ROLE_ARN:
+        required: false
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  drift-detection:
+    name: Drift Detection (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    env:
+      AWS_OIDC_ENABLED: ${{ secrets.AWS_ROLE_ARN != '' }}
+      SLACK_ENABLED: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@a1502cd9e758c50496cc9ac5308c4843bcd56d36 # v3.0.0
+        with:
+          terraform_version: "1.8.0"
+
+      - name: Configure AWS credentials
+        if: env.AWS_OIDC_ENABLED == 'true'
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Plan (drift check)
+        id: plan
+        run: |
+          VAR_FILE_ARG=""
+          if [ -n "${{ inputs.var-file }}" ]; then
+            VAR_FILE_ARG="-var-file=${{ inputs.var-file }}"
+          fi
+          terraform plan -detailed-exitcode -no-color -input=false $VAR_FILE_ARG \
+            2>&1 | tee drift-output.txt
+          echo "exit-code=${PIPESTATUS[0]}" >> $GITHUB_OUTPUT
+        continue-on-error: true
+
+      # exit-code=0 → no changes, exit-code=2 → drift detected
+      - name: Evaluate drift
+        id: drift
+        run: |
+          EXIT_CODE="${{ steps.plan.outputs.exit-code }}"
+          if [ "$EXIT_CODE" = "0" ]; then
+            echo "No drift detected in ${{ inputs.environment }}"
+            echo "drift=false" >> $GITHUB_OUTPUT
+          elif [ "$EXIT_CODE" = "2" ]; then
+            echo "::warning::DRIFT DETECTED in ${{ inputs.environment }}"
+            echo "drift=true" >> $GITHUB_OUTPUT
+          else
+            echo "::error::Terraform plan failed with exit code $EXIT_CODE"
+            exit 1
+          fi
+
+      - name: Create GitHub Issue for drift
+        if: steps.drift.outputs.drift == 'true' && inputs.open-issue-on-drift
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const fs = require('fs');
+            const driftOutput = fs.readFileSync('${{ inputs.working-directory }}/drift-output.txt', 'utf8');
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `Infrastructure drift detected in ${`${{ inputs.environment }}`} — ${new Date().toISOString().split('T')[0]}`,
+              body: `## Terraform Drift Detected
+
+              Environment: \`${{ inputs.environment }}\`
+              Detected at: ${new Date().toISOString()}
+
+              Manual changes were made outside of Terraform. **Do not auto-apply** — review and reconcile manually.
+
+              <details><summary>Plan output (drift details)</summary>
+
+              \`\`\`
+              ${driftOutput.substring(0, 50000)}
+              \`\`\`
+              </details>
+
+              **Next steps:**
+              1. Review the changes above
+              2. Decide: import the change to Terraform state, or revert it
+              3. Close this issue once resolved`,
+              labels: ['infrastructure', 'drift', 'needs-review']
+            });
+
+      - name: Notify Slack on drift
+        if: steps.drift.outputs.drift == 'true' && env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {"text": ":warning: *Infrastructure drift* detected in *${{ inputs.environment }}*. A GitHub Issue has been created for review."}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

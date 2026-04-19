@@ -1,0 +1,61 @@
+# .github/labeler.yml
+# Used by reusable-pr-labeler.yml
+# Automatically labels PRs based on changed file paths
+
+infrastructure:
+  - changed-files:
+    - any-glob-to-any-file:
+      - "**/*.tf"
+      - "**/*.tfvars"
+      - "helm/**"
+      - "k8s/**"
+      - "kubernetes/**"
+
+ci/cd:
+  - changed-files:
+    - any-glob-to-any-file:
+      - ".github/**"
+      - "Dockerfile*"
+      - "docker-compose*.yml"
+
+frontend:
+  - changed-files:
+    - any-glob-to-any-file:
+      - "src/**/*.tsx"
+      - "src/**/*.jsx"
+      - "src/**/*.css"
+      - "public/**"
+
+backend:
+  - changed-files:
+    - any-glob-to-any-file:
+      - "src/**/*.ts"
+      - "src/**/*.py"
+      - "src/**/*.go"
+      - "api/**"
+
+documentation:
+  - changed-files:
+    - any-glob-to-any-file:
+      - "**/*.md"
+      - "docs/**"
+
+security:
+  - changed-files:
+    - any-glob-to-any-file:
+      - ".github/workflows/reusable-*-scan*"
+      - ".github/workflows/reusable-secret*"
+      - ".github/workflows/reusable-codeql*"
+      - "**/.gitleaks.toml"
+      - "**/checkov*.yaml"
+
+dependencies:
+  - changed-files:
+    - any-glob-to-any-file:
+      - "package.json"
+      - "package-lock.json"
+      - "requirements*.txt"
+      - "go.mod"
+      - "go.sum"
+      - "pom.xml"
+      - "build.gradle"

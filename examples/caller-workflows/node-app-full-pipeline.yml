@@ -1,0 +1,143 @@
+# ============================================================
+# EXAMPLE: Full CI/CD pipeline for a Node.js app
+# Copy this to your app repo → .github/workflows/ci-cd.yml
+# Replace YOUR-ORG and YOUR-LIB-REPO with your actual values
+# ============================================================
+name: CI / CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  SERVICE_NAME: my-node-app
+  IMAGE_NAME: my-org/my-node-app
+  REGISTRY: ghcr.io
+
+jobs:
+  # ── CI: Lint ───────────────────────────────────────────────
+  lint:
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-lint.yml@v1.0.0
+    with:
+      language: node
+      node-version: "20"
+
+  # ── CI: Test + Coverage ────────────────────────────────────
+  test:
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-build-test.yml@v1.0.0
+    with:
+      language: node
+      node-version: "20"
+      test-command: "npm test -- --coverage"
+    secrets: inherit
+
+  coverage:
+    needs: test
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-coverage-gate.yml@v1.0.0
+    with:
+      language: node
+      min-coverage: 80
+    secrets: inherit
+
+  # ── Security Scans ─────────────────────────────────────────
+  secret-scan:
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-secret-detection.yml@v1.0.0
+    with:
+      scanner: gitleaks
+      fail-on-detection: true
+
+  dep-audit:
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-dependency-audit.yml@v1.0.0
+    with:
+      language: node
+      fail-on-severity: high
+    secrets: inherit
+
+  sast:
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-codeql-sast.yml@v1.0.0
+    with:
+      languages: '["javascript"]'
+      queries: security-extended
+
+  # ── Docker Build ───────────────────────────────────────────
+  docker:
+    needs: [lint, test, secret-scan]
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-docker-build.yml@v1.0.0
+    with:
+      image-name: ${{ env.IMAGE_NAME }}
+      registry: ${{ env.REGISTRY }}
+      push: ${{ github.ref == 'refs/heads/main' }}
+    secrets: inherit
+
+  # ── Container Security Scan ────────────────────────────────
+  container-scan:
+    needs: docker
+    if: github.ref == 'refs/heads/main'
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-container-scan.yml@v1.0.0
+    with:
+      image-ref: ghcr.io/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+      fail-on: CRITICAL
+      generate-sbom: true
+    secrets: inherit
+
+  # ── Deploy to Staging ──────────────────────────────────────
+  deploy-staging:
+    needs: [docker, container-scan]
+    if: github.ref == 'refs/heads/main'
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-deploy-staging.yml@v1.0.0
+    with:
+      environment: staging
+      service-name: ${{ env.SERVICE_NAME }}
+      image-tag: ghcr.io/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+      deploy-type: k8s
+      health-check-url: https://staging.myapp.com/health
+    secrets: inherit
+
+  # ── Smoke Tests ────────────────────────────────────────────
+  smoke-staging:
+    needs: deploy-staging
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-observability.yml@v1.0.0
+    with:
+      base-url: https://staging.myapp.com
+      test-type: playwright
+      environment: staging
+    secrets: inherit
+
+  # ── Release ────────────────────────────────────────────────
+  release:
+    needs: smoke-staging
+    if: github.ref == 'refs/heads/main'
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-release.yml@v1.0.0
+    with:
+      release-type: release-please
+      language: node
+    secrets: inherit
+
+  # ── Deploy to Production ───────────────────────────────────
+  deploy-production:
+    needs: release
+    if: needs.release.outputs.release-created == 'true'
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-multi-env-promote.yml@v1.0.0
+    with:
+      image-tag: ghcr.io/${{ env.IMAGE_NAME }}:${{ needs.release.outputs.tag-name }}
+      service-name: ${{ env.SERVICE_NAME }}
+      deploy-type: k8s
+    secrets: inherit
+
+  # ── DORA Metrics ───────────────────────────────────────────
+  dora:
+    needs: deploy-production
+    if: always() && github.ref == 'refs/heads/main'
+    uses: YOUR-ORG/YOUR-LIB-REPO/.github/workflows/reusable-observability.yml@v1.0.0
+    with:
+      service-name: ${{ env.SERVICE_NAME }}
+      environment: production
+      deploy-status: ${{ needs.deploy-production.result }}
+      image-tag: ${{ needs.release.outputs.tag-name }}
+    secrets: inherit

@@ -1,0 +1,90 @@
+# ============================================================
+# REUSABLE WORKFLOW: Branch Protection Audit
+# Verify org-wide branch protection rules are in place
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-branch-protection.yml@v1.0.0
+# ============================================================
+name: Reusable — Branch Protection Audit
+
+on:
+  workflow_call:
+    inputs:
+      protected-branch:
+        description: "Branch to verify protection on"
+        required: false
+        type: string
+        default: "main"
+      require-reviews:
+        description: "Minimum number of required reviews"
+        required: false
+        type: number
+        default: 1
+      require-status-checks:
+        description: "Fail if required status checks are not configured"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      ORG_ADMIN_TOKEN:
+        description: "PAT with admin:org and repo admin rights"
+        required: true
+
+jobs:
+  branch-protection-audit:
+    name: Branch Protection Audit (${{ inputs.protected-branch }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Fetch branch protection rules
+        id: protection
+        run: |
+          RESPONSE=$(curl -s \
+            -H "Authorization: Bearer ${{ secrets.ORG_ADMIN_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/branches/${{ inputs.protected-branch }}/protection")
+
+          echo "$RESPONSE" | python3 -c "
+          import sys, json
+          data = json.load(sys.stdin)
+
+          errors = []
+
+          # Check: branch protection exists
+          if 'message' in data and data['message'] == 'Branch not protected':
+              print('ERROR: Branch ${{ inputs.protected-branch }} is NOT protected!')
+              sys.exit(1)
+
+          # Check: PR reviews required
+          reviews = data.get('required_pull_request_reviews', {})
+          min_reviews = reviews.get('required_approving_review_count', 0)
+          if min_reviews < ${{ inputs.require-reviews }}:
+              errors.append(f'Required reviews ({min_reviews}) < minimum (${{ inputs.require-reviews }})')
+
+          # Check: dismiss stale reviews
+          if not reviews.get('dismiss_stale_reviews', False):
+              errors.append('Stale review dismissal is not enabled')
+
+          # Check: status checks required
+          status_checks = data.get('required_status_checks')
+          if ${{ inputs.require-status-checks }} and not status_checks:
+              errors.append('Required status checks are not configured')
+
+          # Check: force push disabled
+          enforce_admins = data.get('enforce_admins', {})
+          if not enforce_admins.get('enabled', False):
+              errors.append('Branch protection is not enforced for admins')
+
+          if errors:
+              for e in errors:
+                  print(f'VIOLATION: {e}')
+              sys.exit(1)
+          else:
+              print('All branch protection checks passed')
+          "
+
+      - name: Write audit summary
+        if: always()
+        run: |
+          echo "## Branch Protection Audit: ${{ inputs.protected-branch }}" >> $GITHUB_STEP_SUMMARY
+          echo "Repo: \`${{ github.repository }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "Branch: \`${{ inputs.protected-branch }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "Audited at: $(date -u)" >> $GITHUB_STEP_SUMMARY

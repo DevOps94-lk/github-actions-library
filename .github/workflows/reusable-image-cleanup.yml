@@ -1,0 +1,206 @@
+# ============================================================
+# REUSABLE WORKFLOW: Container image GC for GHCR / ECR
+# Run weekly. Keeps last N tagged + deletes untagged > X days.
+# Real-world cost saver: untagged image layers accumulate at $0.10/GB/mo.
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-image-cleanup.yml@v1.0.0
+# ============================================================
+name: Reusable — Container Image Cleanup
+
+on:
+  workflow_call:
+    inputs:
+      registry:
+        description: "Registry: ghcr | ecr"
+        required: true
+        type: string
+      package-name:
+        description: "GHCR: package name (e.g. my-app). ECR: repository name."
+        required: true
+        type: string
+      package-owner:
+        description: "GHCR only: org or user owning the package (defaults to repo owner)"
+        required: false
+        type: string
+        default: ""
+      keep-last-n-tagged:
+        description: "Number of most-recent tagged images to retain"
+        required: false
+        type: number
+        default: 10
+      untagged-older-than-days:
+        description: "Delete untagged images older than N days"
+        required: false
+        type: number
+        default: 30
+      keep-tag-patterns:
+        description: "Comma-separated regex patterns — never delete tags matching these (e.g. ^v[0-9]+,^latest$,^main-)"
+        required: false
+        type: string
+        default: "^v[0-9]+\\.[0-9]+\\.[0-9]+,^latest$"
+      dry-run:
+        description: "Print what would be deleted without deleting"
+        required: false
+        type: boolean
+        default: false
+      aws-region:
+        description: "ECR only: AWS region"
+        required: false
+        type: string
+        default: "us-east-1"
+    secrets:
+      GHCR_ADMIN_TOKEN:
+        description: "PAT with delete:packages scope (GITHUB_TOKEN cannot delete org packages)"
+        required: false
+      AWS_ROLE_ARN:
+        description: "ECR only: OIDC role with ecr:BatchDeleteImage permission"
+        required: false
+
+jobs:
+  cleanup:
+    name: Cleanup ${{ inputs.registry }}/${{ inputs.package-name }}
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      id-token: write
+      contents: read
+
+    steps:
+      # ── GHCR cleanup ─────────────────────────────────────
+      - name: GHCR — list & delete versions
+        if: inputs.registry == 'ghcr'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          KEEP_LAST_N: ${{ inputs.keep-last-n-tagged }}
+          UNTAGGED_DAYS: ${{ inputs.untagged-older-than-days }}
+          KEEP_PATTERNS: ${{ inputs.keep-tag-patterns }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          PACKAGE_NAME: ${{ inputs.package-name }}
+          PACKAGE_OWNER: ${{ inputs.package-owner || github.repository_owner }}
+        with:
+          github-token: ${{ secrets.GHCR_ADMIN_TOKEN || secrets.GITHUB_TOKEN }}
+          script: |
+            const owner = process.env.PACKAGE_OWNER;
+            const name = process.env.PACKAGE_NAME;
+            const keepLastN = parseInt(process.env.KEEP_LAST_N, 10);
+            const untaggedDays = parseInt(process.env.UNTAGGED_DAYS, 10);
+            const dryRun = process.env.DRY_RUN === 'true';
+            const keepRegexes = process.env.KEEP_PATTERNS.split(',')
+              .filter(Boolean).map(p => new RegExp(p.trim()));
+
+            // Try org endpoint first; fall back to user endpoint
+            let listFn = github.rest.packages.getAllPackageVersionsForPackageOwnedByOrg;
+            let listParams = { org: owner, package_type: 'container', package_name: name, per_page: 100 };
+            try {
+              await listFn(listParams);
+            } catch {
+              listFn = github.rest.packages.getAllPackageVersionsForPackageOwnedByUser;
+              listParams = { username: owner, package_type: 'container', package_name: name, per_page: 100 };
+            }
+
+            const versions = await github.paginate(listFn, listParams);
+            console.log(`Found ${versions.length} versions of ${owner}/${name}`);
+
+            const cutoff = Date.now() - untaggedDays * 24 * 60 * 60 * 1000;
+            const tagged = versions.filter(v => (v.metadata.container.tags || []).length > 0)
+              .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+            const untagged = versions.filter(v => (v.metadata.container.tags || []).length === 0);
+
+            const toDelete = [];
+
+            // Untagged older than cutoff
+            for (const v of untagged) {
+              if (new Date(v.created_at).getTime() < cutoff) {
+                toDelete.push({ ...v, reason: `untagged & older than ${untaggedDays}d` });
+              }
+            }
+
+            // Tagged beyond keep-last-N (skipping protected patterns)
+            for (let i = keepLastN; i < tagged.length; i++) {
+              const v = tagged[i];
+              const tags = v.metadata.container.tags;
+              const protectedTag = tags.find(t => keepRegexes.some(re => re.test(t)));
+              if (protectedTag) {
+                console.log(`KEEP (matches pattern '${protectedTag}'): ${tags.join(',')}`);
+                continue;
+              }
+              toDelete.push({ ...v, reason: `beyond keep-last-${keepLastN}` });
+            }
+
+            console.log(`Marked ${toDelete.length} versions for deletion`);
+            for (const v of toDelete) {
+              const label = (v.metadata.container.tags[0] || `id:${v.id}`);
+              console.log(`  - ${label} (${v.reason}) — created ${v.created_at}`);
+              if (!dryRun) {
+                const delParams = listFn === github.rest.packages.getAllPackageVersionsForPackageOwnedByOrg
+                  ? { org: owner, package_type: 'container', package_name: name, package_version_id: v.id }
+                  : { username: owner, package_type: 'container', package_name: name, package_version_id: v.id };
+                const delFn = listFn === github.rest.packages.getAllPackageVersionsForPackageOwnedByOrg
+                  ? github.rest.packages.deletePackageVersionForOrg
+                  : github.rest.packages.deletePackageVersionForUser;
+                await delFn(delParams);
+              }
+            }
+
+            await core.summary
+              .addHeading(`GHCR cleanup: ${owner}/${name}`)
+              .addTable([
+                [{ data: 'Metric', header: true }, { data: 'Count', header: true }],
+                ['Total versions', String(versions.length)],
+                ['Tagged', String(tagged.length)],
+                ['Untagged', String(untagged.length)],
+                ['Deleted', String(dryRun ? 0 : toDelete.length)],
+                ['Dry run', String(dryRun)],
+              ])
+              .write();
+
+      # ── ECR cleanup ──────────────────────────────────────
+      - name: ECR — configure AWS credentials
+        if: inputs.registry == 'ecr'
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: ECR — delete untagged & old tagged images
+        if: inputs.registry == 'ecr'
+        env:
+          REPO: ${{ inputs.package-name }}
+          KEEP_LAST_N: ${{ inputs.keep-last-n-tagged }}
+          UNTAGGED_DAYS: ${{ inputs.untagged-older-than-days }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -e
+          CUTOFF_EPOCH=$(date -u -d "${UNTAGGED_DAYS} days ago" +%s)
+
+          # Untagged images older than cutoff
+          UNTAGGED_DIGESTS=$(aws ecr list-images --repository-name "$REPO" \
+            --filter tagStatus=UNTAGGED --query 'imageIds[*].imageDigest' --output text)
+
+          for DIGEST in $UNTAGGED_DIGESTS; do
+            PUSHED=$(aws ecr describe-images --repository-name "$REPO" \
+              --image-ids imageDigest="$DIGEST" \
+              --query 'imageDetails[0].imagePushedAt' --output text)
+            PUSHED_EPOCH=$(date -u -d "$PUSHED" +%s 2>/dev/null || echo 0)
+            if [ "$PUSHED_EPOCH" -lt "$CUTOFF_EPOCH" ]; then
+              echo "DELETE untagged $DIGEST (pushed $PUSHED)"
+              [ "$DRY_RUN" = "true" ] || \
+                aws ecr batch-delete-image --repository-name "$REPO" \
+                  --image-ids imageDigest="$DIGEST" > /dev/null
+            fi
+          done
+
+          # Tagged: keep last N most-recent
+          OLD_TAGS=$(aws ecr describe-images --repository-name "$REPO" \
+            --filter tagStatus=TAGGED \
+            --query "sort_by(imageDetails, &imagePushedAt)[:-${KEEP_LAST_N}].imageTags[0]" \
+            --output text)
+          for TAG in $OLD_TAGS; do
+            [ "$TAG" = "None" ] && continue
+            echo "DELETE tag $TAG"
+            [ "$DRY_RUN" = "true" ] || \
+              aws ecr batch-delete-image --repository-name "$REPO" \
+                --image-ids imageTag="$TAG" > /dev/null
+          done
+
+          echo "## ECR cleanup: $REPO" >> $GITHUB_STEP_SUMMARY
+          echo "Dry run: \`$DRY_RUN\`" >> $GITHUB_STEP_SUMMARY

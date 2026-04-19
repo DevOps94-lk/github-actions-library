@@ -1,0 +1,164 @@
+# ============================================================
+# REUSABLE WORKFLOW: Build & Test
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-build-test.yml@v1.0.0
+# ============================================================
+name: Reusable — Build & Test
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: "Language runtime: node | python | go | java"
+        required: true
+        type: string
+      node-version:
+        description: "Node.js version (if language=node)"
+        required: false
+        type: string
+        default: "20"
+      python-version:
+        description: "Python version (if language=python)"
+        required: false
+        type: string
+        default: "3.12"
+      go-version:
+        description: "Go version (if language=go)"
+        required: false
+        type: string
+        default: "1.22"
+      java-version:
+        description: "Java version (if language=java)"
+        required: false
+        type: string
+        default: "21"
+      test-command:
+        description: "Command to run tests"
+        required: false
+        type: string
+        default: ""
+      build-command:
+        description: "Command to build the project"
+        required: false
+        type: string
+        default: ""
+      working-directory:
+        description: "Working directory for commands"
+        required: false
+        type: string
+        default: "."
+      cache-dependency-path:
+        description: "Path to dependency lock file for caching"
+        required: false
+        type: string
+        default: ""
+      upload-artifact:
+        description: "Upload build artifacts"
+        required: false
+        type: boolean
+        default: false
+      artifact-path:
+        description: "Path to artifact to upload"
+        required: false
+        type: string
+        default: "dist/"
+    outputs:
+      artifact-name:
+        description: "Name of uploaded artifact"
+        value: ${{ jobs.build-test.outputs.artifact-name }}
+
+jobs:
+  build-test:
+    name: Build & Test (${{ inputs.language }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    outputs:
+      artifact-name: ${{ steps.artifact.outputs.name }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      # ── Node.js ────────────────────────────────────────────
+      - name: Setup Node.js
+        if: inputs.language == 'node'
+        uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: "npm"
+          cache-dependency-path: ${{ inputs.cache-dependency-path || 'package-lock.json' }}
+
+      - name: Install Node dependencies
+        if: inputs.language == 'node'
+        run: npm ci
+
+      # ── Python ─────────────────────────────────────────────
+      - name: Setup Python
+        if: inputs.language == 'python'
+        uses: actions/setup-python@82c7e631bb3cdc910f68e0081d67478d79c6982d # v5.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: "pip"
+          cache-dependency-path: ${{ inputs.cache-dependency-path || 'requirements*.txt' }}
+
+      - name: Install Python dependencies
+        if: inputs.language == 'python'
+        run: pip install -r requirements.txt
+
+      # ── Go ─────────────────────────────────────────────────
+      - name: Setup Go
+        if: inputs.language == 'go'
+        uses: actions/setup-go@cdcb36043654635271a94b9a6d1392de5bb323a7 # v5.0.1
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache: true
+
+      - name: Download Go modules
+        if: inputs.language == 'go'
+        run: go mod download
+
+      # ── Java ───────────────────────────────────────────────
+      - name: Setup Java
+        if: inputs.language == 'java'
+        uses: actions/setup-java@99b8673ff64fbf99d8d325f52d9a5bdedb8483e9 # v4.2.1
+        with:
+          java-version: ${{ inputs.java-version }}
+          distribution: "temurin"
+          cache: "maven"
+
+      # ── Build ──────────────────────────────────────────────
+      - name: Build
+        if: inputs.build-command != ''
+        run: ${{ inputs.build-command }}
+
+      # ── Test ───────────────────────────────────────────────
+      - name: Test
+        if: inputs.test-command != ''
+        run: ${{ inputs.test-command }}
+
+      - name: Default Node test
+        if: inputs.language == 'node' && inputs.test-command == ''
+        run: npm test
+
+      - name: Default Python test
+        if: inputs.language == 'python' && inputs.test-command == ''
+        run: python -m pytest --tb=short
+
+      - name: Default Go test
+        if: inputs.language == 'go' && inputs.test-command == ''
+        run: go test ./... -race -count=1
+
+      - name: Default Java test
+        if: inputs.language == 'java' && inputs.test-command == ''
+        run: mvn test --no-transfer-progress
+
+      # ── Artifact ───────────────────────────────────────────
+      - name: Upload build artifact
+        id: artifact
+        if: inputs.upload-artifact
+        uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        with:
+          name: build-${{ github.sha }}
+          path: ${{ inputs.working-directory }}/${{ inputs.artifact-path }}
+          retention-days: 7

@@ -1,0 +1,105 @@
+# ============================================================
+# REUSABLE WORKFLOW: DORA Metrics Publisher
+# Tracks: Deployment Frequency, Lead Time, MTTR, Change Fail Rate
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-dora-metrics.yml@v1.0.0
+# ============================================================
+name: Reusable — DORA Metrics Publisher
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: "Service being deployed"
+        required: true
+        type: string
+      environment:
+        description: "Target environment"
+        required: true
+        type: string
+      deploy-status:
+        description: "Deployment result: success | failure | rollback"
+        required: true
+        type: string
+      image-tag:
+        description: "Deployed image tag"
+        required: false
+        type: string
+        default: ""
+      lead-time-minutes:
+        description: "Time from commit to deploy in minutes"
+        required: false
+        type: number
+        default: 0
+    secrets:
+      DATADOG_API_KEY:
+        required: false
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  publish-metrics:
+    name: Publish DORA Metrics
+    runs-on: ubuntu-latest
+    env:
+      DATADOG_ENABLED: ${{ secrets.DATADOG_API_KEY != '' }}
+
+    steps:
+      - name: Compute deployment metadata
+        id: meta
+        run: |
+          echo "timestamp=$(date -u +%s)" >> $GITHUB_OUTPUT
+          echo "date=$(date -u +%Y-%m-%d)" >> $GITHUB_OUTPUT
+          echo "run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >> $GITHUB_OUTPUT
+
+      - name: Push deployment event to Datadog
+        if: env.DATADOG_ENABLED == 'true'
+        run: |
+          # Send deployment event to Datadog Events API
+          curl -s -X POST "https://api.datadoghq.com/api/v1/events" \
+            -H "Content-Type: application/json" \
+            -H "DD-API-KEY: ${{ secrets.DATADOG_API_KEY }}" \
+            -d '{
+              "title": "Deployment: ${{ inputs.service-name }} to ${{ inputs.environment }}",
+              "text": "Image: ${{ inputs.image-tag }} | Status: ${{ inputs.deploy-status }}",
+              "tags": [
+                "service:${{ inputs.service-name }}",
+                "environment:${{ inputs.environment }}",
+                "deploy_status:${{ inputs.deploy-status }}",
+                "git_sha:${{ github.sha }}"
+              ],
+              "alert_type": "${{ inputs.deploy-status == 'success' && 'success' || 'error' }}"
+            }'
+
+          # Push DORA deployment frequency metric
+          curl -s -X POST "https://api.datadoghq.com/api/v1/series" \
+            -H "Content-Type: application/json" \
+            -H "DD-API-KEY: ${{ secrets.DATADOG_API_KEY }}" \
+            -d '{
+              "series": [
+                {
+                  "metric": "dora.deployment_frequency",
+                  "points": [[${{ steps.meta.outputs.timestamp }}, 1]],
+                  "type": "count",
+                  "tags": ["service:${{ inputs.service-name }}", "environment:${{ inputs.environment }}", "status:${{ inputs.deploy-status }}"]
+                },
+                {
+                  "metric": "dora.lead_time_minutes",
+                  "points": [[${{ steps.meta.outputs.timestamp }}, ${{ inputs.lead-time-minutes }}]],
+                  "type": "gauge",
+                  "tags": ["service:${{ inputs.service-name }}", "environment:${{ inputs.environment }}"]
+                }
+              ]
+            }'
+
+      - name: Write deployment record to GITHUB_STEP_SUMMARY
+        run: |
+          echo "## DORA Metrics Published" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Metric | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Service | \`${{ inputs.service-name }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Environment | \`${{ inputs.environment }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Deploy Status | \`${{ inputs.deploy-status }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Lead Time | \`${{ inputs.lead-time-minutes }} min\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Image Tag | \`${{ inputs.image-tag }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Timestamp | $(date -u) |" >> $GITHUB_STEP_SUMMARY

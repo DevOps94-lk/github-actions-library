@@ -1,0 +1,97 @@
+# ============================================================
+# REUSABLE WORKFLOW: Self-Hosted Runner Health Monitor
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-runner-health.yml@v1.0.0
+# ============================================================
+name: Reusable — Runner Health Check
+
+on:
+  workflow_call:
+    inputs:
+      runner-label:
+        description: "Label of the runner group to test"
+        required: false
+        type: string
+        default: "self-hosted"
+      expected-tools:
+        description: "Space-separated list of tools expected on runner"
+        required: false
+        type: string
+        default: "docker kubectl helm terraform"
+      disk-threshold-gb:
+        description: "Minimum free disk space required (GB)"
+        required: false
+        type: number
+        default: 10
+    secrets:
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  runner-health:
+    name: Runner Health Check
+    runs-on: ${{ inputs.runner-label }}
+    env:
+      SLACK_ENABLED: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+
+    steps:
+      - name: System info
+        run: |
+          echo "=== Runner system info ==="
+          uname -a
+          cat /etc/os-release 2>/dev/null || true
+          echo ""
+          echo "=== CPU & Memory ==="
+          nproc
+          free -h 2>/dev/null || vm_stat 2>/dev/null || true
+          echo ""
+          echo "=== Disk space ==="
+          df -h /
+
+      - name: Check disk space
+        run: |
+          FREE_GB=$(df / | awk 'NR==2 {print int($4 / 1048576)}')
+          echo "Free disk: ${FREE_GB} GB"
+          if [ "$FREE_GB" -lt "${{ inputs.disk-threshold-gb }}" ]; then
+            echo "::error::Disk space critically low: ${FREE_GB} GB free (minimum: ${{ inputs.disk-threshold-gb }} GB)"
+            exit 1
+          fi
+          echo "Disk space OK: ${FREE_GB} GB free"
+
+      - name: Verify expected tools are installed
+        run: |
+          MISSING=()
+          for TOOL in ${{ inputs.expected-tools }}; do
+            if command -v "$TOOL" &>/dev/null; then
+              echo "OK: $TOOL ($(command -v $TOOL))"
+            else
+              echo "MISSING: $TOOL"
+              MISSING+=("$TOOL")
+            fi
+          done
+          if [ ${#MISSING[@]} -gt 0 ]; then
+            echo "::error::Missing tools: ${MISSING[*]}"
+            exit 1
+          fi
+
+      - name: Docker daemon health
+        if: contains(inputs.expected-tools, 'docker')
+        run: |
+          docker info > /dev/null 2>&1 || (echo "::error::Docker daemon not running" && exit 1)
+          docker run --rm hello-world > /dev/null 2>&1 || true
+          echo "Docker is healthy"
+
+      - name: Clean up Docker (prune old images/containers)
+        if: contains(inputs.expected-tools, 'docker')
+        run: |
+          docker system prune -f --filter "until=24h" || true
+          echo "Docker pruned"
+
+      - name: Notify Slack on failure
+        if: failure() && env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {"text": ":red_circle: *Runner health check FAILED* on label `${{ inputs.runner-label }}` in `${{ github.repository }}`. Check disk space and tool availability."}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

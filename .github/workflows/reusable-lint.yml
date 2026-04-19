@@ -1,0 +1,124 @@
+# ============================================================
+# REUSABLE WORKFLOW: Code Linting & Formatting
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-lint.yml@v1.0.0
+# ============================================================
+name: Reusable — Lint & Format Check
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: "Language: node | python | go | all"
+        required: false
+        type: string
+        default: "all"
+      enable-super-linter:
+        description: "Use Super-Linter (multi-language)"
+        required: false
+        type: boolean
+        default: false
+      node-version:
+        description: "Node.js version"
+        required: false
+        type: string
+        default: "20"
+      python-version:
+        description: "Python version"
+        required: false
+        type: string
+        default: "3.12"
+      working-directory:
+        description: "Working directory"
+        required: false
+        type: string
+        default: "."
+
+jobs:
+  lint:
+    name: Lint & Format
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+        with:
+          fetch-depth: 0   # needed for super-linter diff mode
+
+      # ── Super-Linter (all languages at once) ───────────────
+      - name: Super-Linter
+        if: inputs.enable-super-linter
+        uses: super-linter/super-linter@v6.8.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VALIDATE_ALL_CODEBASE: false   # only changed files on PR
+          DEFAULT_BRANCH: main
+          VALIDATE_YAML: true
+          VALIDATE_JSON: true
+          VALIDATE_MARKDOWN: true
+          VALIDATE_DOCKERFILE_HADOLINT: true
+          VALIDATE_BASH: true
+
+      # ── Node.js ────────────────────────────────────────────
+      - name: Setup Node.js
+        if: inputs.language == 'node' || inputs.language == 'all'
+        uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: "npm"
+
+      - name: Node — ESLint
+        if: (inputs.language == 'node' || inputs.language == 'all') && !inputs.enable-super-linter
+        run: |
+          if [ -f package.json ] && grep -q '"eslint"' package.json; then
+            npm ci --prefer-offline
+            npx eslint . --ext .js,.ts,.jsx,.tsx --max-warnings=0
+          else
+            echo "No ESLint config found, skipping"
+          fi
+
+      - name: Node — Prettier check
+        if: (inputs.language == 'node' || inputs.language == 'all') && !inputs.enable-super-linter
+        run: |
+          if [ -f .prettierrc ] || [ -f prettier.config.js ]; then
+            npx prettier --check "**/*.{js,ts,jsx,tsx,json,md}"
+          else
+            echo "No Prettier config found, skipping"
+          fi
+
+      # ── Python ─────────────────────────────────────────────
+      - name: Setup Python
+        if: inputs.language == 'python' || inputs.language == 'all'
+        uses: actions/setup-python@82c7e631bb3cdc910f68e0081d67478d79c6982d # v5.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Python — Ruff lint & format
+        if: (inputs.language == 'python' || inputs.language == 'all') && !inputs.enable-super-linter
+        run: |
+          pip install ruff --quiet
+          ruff check .
+          ruff format --check .
+
+      # ── Go ─────────────────────────────────────────────────
+      - name: Go — golangci-lint
+        if: (inputs.language == 'go' || inputs.language == 'all') && !inputs.enable-super-linter
+        uses: golangci/golangci-lint-action@3cfe3a4abbb849e10058ce4af15d205b6da42804 # v4.0.0
+        with:
+          version: latest
+
+      # ── YAML / Dockerfile / Shell (always) ─────────────────
+      - name: YAML lint
+        if: "!inputs.enable-super-linter"
+        run: |
+          pip install yamllint --quiet
+          yamllint -d relaxed .github/
+
+      - name: Hadolint (Dockerfile lint)
+        if: "!inputs.enable-super-linter"
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
+        with:
+          ignore: DL3008,DL3013
+          failure-threshold: error

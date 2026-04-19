@@ -1,0 +1,168 @@
+# ============================================================
+# REUSABLE WORKFLOW: Progressive Canary Deploy (Argo Rollouts / Flagger)
+# Shifts traffic 10% → 50% → 100% with automatic abort on SLO breach
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-canary-deploy.yml@v1.0.0
+# ============================================================
+name: Reusable — Canary Deploy
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: "Argo Rollout / Flagger Canary resource name"
+        required: true
+        type: string
+      namespace:
+        description: "Kubernetes namespace"
+        required: true
+        type: string
+      image-tag:
+        description: "New image tag to roll out"
+        required: true
+        type: string
+      controller:
+        description: "Progressive delivery controller: argo-rollouts | flagger"
+        required: false
+        type: string
+        default: "argo-rollouts"
+      analysis-timeout-minutes:
+        description: "Max time to wait for analysis to complete"
+        required: false
+        type: number
+        default: 30
+      promote-on-success:
+        description: "Auto-promote to 100% if analysis passes (set false to require manual)"
+        required: false
+        type: boolean
+        default: true
+      prometheus-url:
+        description: "Prometheus URL for pre-rollout SLO sanity check (optional)"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      KUBECONFIG_B64:
+        required: true
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  canary:
+    name: Canary deploy ${{ inputs.service-name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SLACK_ENABLED: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+
+    steps:
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@3e0aec4d80787158d308d7b364cb1b702e7feb7f # v4.0.0
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBECONFIG_B64 }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      # ── Pre-flight: SLO check before kicking off rollout ─
+      - name: Pre-flight SLO check
+        if: inputs.prometheus-url != ''
+        run: |
+          # 5-minute error rate must be under 1% before we start a rollout
+          QUERY='sum(rate(http_requests_total{service="${{ inputs.service-name }}",status=~"5.."}[5m])) / sum(rate(http_requests_total{service="${{ inputs.service-name }}"}[5m]))'
+          RATE=$(curl -fsSG --data-urlencode "query=$QUERY" \
+            "${{ inputs.prometheus-url }}/api/v1/query" \
+            | jq -r '.data.result[0].value[1] // "0"')
+          echo "Current 5xx rate: $RATE"
+          if awk -v r="$RATE" 'BEGIN { exit !(r > 0.01) }'; then
+            echo "::error::Pre-flight failed — current error rate $RATE exceeds 1% threshold. Aborting canary."
+            exit 1
+          fi
+
+      # ── Argo Rollouts path ───────────────────────────────
+      - name: Install argo-rollouts kubectl plugin
+        if: inputs.controller == 'argo-rollouts'
+        run: |
+          curl -L -o /tmp/kubectl-argo-rollouts \
+            https://github.com/argoproj/argo-rollouts/releases/latest/download/kubectl-argo-rollouts-linux-amd64
+          chmod +x /tmp/kubectl-argo-rollouts
+          sudo mv /tmp/kubectl-argo-rollouts /usr/local/bin/
+
+      - name: Argo Rollouts — set image
+        if: inputs.controller == 'argo-rollouts'
+        run: |
+          kubectl argo rollouts set image ${{ inputs.service-name }} \
+            "*=${{ inputs.image-tag }}" \
+            -n ${{ inputs.namespace }}
+
+      - name: Argo Rollouts — watch analysis
+        if: inputs.controller == 'argo-rollouts'
+        run: |
+          # Block until paused (manual promote) or completed/failed
+          timeout ${{ inputs.analysis-timeout-minutes }}m \
+            kubectl argo rollouts get rollout ${{ inputs.service-name }} \
+              -n ${{ inputs.namespace }} --watch || EXIT=$?
+
+          STATUS=$(kubectl argo rollouts status ${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} 2>&1 || true)
+          echo "Rollout status: $STATUS"
+
+          case "$STATUS" in
+            *Healthy*)        echo "Canary analysis passed";;
+            *Paused*)         echo "Rollout paused — manual promotion needed" ;;
+            *Degraded*|*Error*)
+              echo "::error::Canary analysis failed — auto-rollback initiated by controller"
+              kubectl argo rollouts undo ${{ inputs.service-name }} -n ${{ inputs.namespace }}
+              exit 1
+              ;;
+            *) echo "::warning::Unexpected status: $STATUS" ;;
+          esac
+
+      - name: Argo Rollouts — promote to 100%
+        if: inputs.controller == 'argo-rollouts' && inputs.promote-on-success
+        run: |
+          kubectl argo rollouts promote ${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }}
+          kubectl argo rollouts status ${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} --timeout=10m
+
+      # ── Flagger path ─────────────────────────────────────
+      - name: Flagger — patch Deployment image (Flagger watches & canaries automatically)
+        if: inputs.controller == 'flagger'
+        run: |
+          # Flagger watches the underlying Deployment; updating the image triggers the canary
+          kubectl set image deployment/${{ inputs.service-name }} \
+            ${{ inputs.service-name }}=${{ inputs.image-tag }} \
+            -n ${{ inputs.namespace }}
+
+      - name: Flagger — wait for canary to reach Succeeded
+        if: inputs.controller == 'flagger'
+        run: |
+          # Poll Canary CR until status.phase = Succeeded or Failed
+          DEADLINE=$(( $(date +%s) + ${{ inputs.analysis-timeout-minutes }} * 60 ))
+          while [ $(date +%s) -lt $DEADLINE ]; do
+            PHASE=$(kubectl get canary ${{ inputs.service-name }} \
+              -n ${{ inputs.namespace }} \
+              -o jsonpath='{.status.phase}' 2>/dev/null || echo "Unknown")
+            WEIGHT=$(kubectl get canary ${{ inputs.service-name }} \
+              -n ${{ inputs.namespace }} \
+              -o jsonpath='{.status.canaryWeight}' 2>/dev/null || echo "0")
+            echo "Phase: $PHASE, canary weight: ${WEIGHT}%"
+            case "$PHASE" in
+              Succeeded) echo "Canary promoted to 100%"; exit 0 ;;
+              Failed)    echo "::error::Canary failed — Flagger rolled back"; exit 1 ;;
+            esac
+            sleep 20
+          done
+          echo "::error::Canary analysis timed out after ${{ inputs.analysis-timeout-minutes }} minutes"
+          exit 1
+
+      - name: Notify Slack on canary failure
+        if: failure() && env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {"text": ":warning: *Canary FAILED* for `${{ inputs.service-name }}` (${{ inputs.namespace }}) — image `${{ inputs.image-tag }}`. Controller `${{ inputs.controller }}` should have rolled back. <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View logs>"}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

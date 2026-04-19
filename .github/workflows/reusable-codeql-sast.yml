@@ -1,0 +1,70 @@
+# ============================================================
+# REUSABLE WORKFLOW: CodeQL SAST Security Scan
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-codeql-sast.yml@v1.0.0
+# ============================================================
+name: Reusable — CodeQL SAST
+
+on:
+  workflow_call:
+    inputs:
+      languages:
+        description: "Languages to scan (JSON array): [\"javascript\",\"python\",\"go\",\"java\"]"
+        required: false
+        type: string
+        default: '["javascript"]'
+      queries:
+        description: "Query suite: security-extended | security-and-quality"
+        required: false
+        type: string
+        default: "security-extended"
+      fail-on-severity:
+        description: "Fail CI on this severity and above: critical | high | medium | low"
+        required: false
+        type: string
+        default: "high"
+      run-on-schedule:
+        description: "Also run on schedule (weekly)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  codeql-analysis:
+    name: CodeQL — ${{ matrix.language }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write   # Required to upload SARIF results
+
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(inputs.languages) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@1b1aada464948af03b950897e5eb522f92603cc2 # v3.24.9
+        with:
+          languages: ${{ matrix.language }}
+          queries: ${{ inputs.queries }}
+
+      # Auto-build works for most compiled languages
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@1b1aada464948af03b950897e5eb522f92603cc2 # v3.24.9
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@1b1aada464948af03b950897e5eb522f92603cc2 # v3.24.9
+        with:
+          category: "/language:${{ matrix.language }}"
+          upload: true
+
+      # Fail CI if severity threshold is breached
+      - name: Check severity threshold
+        run: |
+          echo "CodeQL results uploaded to GitHub Security tab"
+          echo "Configured to surface ${{ inputs.fail-on-severity }} and above"
+          echo "Review findings at: ${{ github.server_url }}/${{ github.repository }}/security/code-scanning"

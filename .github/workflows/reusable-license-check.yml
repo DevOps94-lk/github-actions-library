@@ -1,0 +1,93 @@
+# ============================================================
+# REUSABLE WORKFLOW: License Compliance Check
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-license-check.yml@v1.0.0
+# ============================================================
+name: Reusable — License Compliance Check
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: "Language: node | python | go"
+        required: true
+        type: string
+      allowed-licenses:
+        description: "Semicolon-separated allowed SPDX license IDs"
+        required: false
+        type: string
+        default: "MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;ISC;Unlicense;CC0-1.0"
+      fail-on-violation:
+        description: "Fail CI when a disallowed license is found"
+        required: false
+        type: boolean
+        default: true
+      node-version:
+        description: "Node.js version"
+        required: false
+        type: string
+        default: "20"
+
+jobs:
+  license-check:
+    name: License Compliance (${{ inputs.language }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      # ── Node.js ────────────────────────────────────────────
+      - name: Setup Node.js
+        if: inputs.language == 'node'
+        uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Node — install & check licenses
+        if: inputs.language == 'node'
+        run: |
+          npm ci --prefer-offline
+          npx license-checker \
+            --onlyAllow "${{ inputs.allowed-licenses }}" \
+            --excludePrivatePackages \
+            --json \
+            --out license-report.json
+          npx license-checker \
+            --onlyAllow "${{ inputs.allowed-licenses }}" \
+            --excludePrivatePackages \
+            ${{ inputs.fail-on-violation && '--failOn "GPL;LGPL;AGPL"' || '' }}
+
+      # ── Python ─────────────────────────────────────────────
+      - name: Python — check licenses with pip-licenses
+        if: inputs.language == 'python'
+        run: |
+          pip install pip-licenses --quiet
+          if [ -f requirements.txt ]; then pip install -r requirements.txt --quiet; fi
+          pip-licenses --format=json --output-file=license-report.json
+          pip-licenses --format=plain-vertical
+
+          # Check for GPL licenses
+          if pip-licenses --format=plain | grep -Ei "^(GPL|LGPL|AGPL)" | grep -v "LGPL compatible"; then
+            echo "::warning::Potentially restrictive licenses found — review required"
+            ${{ inputs.fail-on-violation }} && exit 1 || true
+          fi
+
+      # ── Go ─────────────────────────────────────────────────
+      - name: Go — check licenses with go-licenses
+        if: inputs.language == 'go'
+        run: |
+          go install github.com/google/go-licenses@latest
+          go-licenses report ./... \
+            --template=${{ inputs.fail-on-violation && '--ignore_missing_license' || '' }} \
+            2>/dev/null || true
+          go-licenses check ./... \
+            --allowed_licenses="$( echo "${{ inputs.allowed-licenses }}" | tr ';' ',' )" \
+            || (${{ inputs.fail-on-violation }} && exit 1 || true)
+
+      - name: Upload license report
+        if: always()
+        uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        with:
+          name: license-report-${{ github.sha }}
+          path: license-report.json
+          retention-days: 90

@@ -1,0 +1,112 @@
+# ============================================================
+# REUSABLE WORKFLOW: Terraform Apply (on merge to main)
+# Usage: uses: your-org/.github-actions-lib/.github/workflows/reusable-terraform-apply.yml@v1.0.0
+# ============================================================
+name: Reusable — Terraform Apply
+
+on:
+  workflow_call:
+    inputs:
+      terraform-version:
+        description: "Terraform version"
+        required: false
+        type: string
+        default: "1.8.0"
+      working-directory:
+        description: "Directory containing Terraform config"
+        required: false
+        type: string
+        default: "."
+      environment:
+        description: "Target environment: dev | staging | production"
+        required: true
+        type: string
+      aws-region:
+        description: "AWS region"
+        required: false
+        type: string
+        default: "us-east-1"
+      backend-config:
+        description: "Extra backend config args"
+        required: false
+        type: string
+        default: ""
+      var-file:
+        description: "Terraform var file"
+        required: false
+        type: string
+        default: ""
+      auto-approve:
+        description: "Auto-approve apply (disable for production)"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      AWS_ROLE_ARN:
+        required: false
+      TF_API_TOKEN:
+        required: false
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  terraform-apply:
+    name: Terraform Apply (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}   # GitHub Environment approval gate
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: terraform-${{ inputs.environment }}-apply
+      cancel-in-progress: false   # never cancel an in-flight apply
+    env:
+      AWS_OIDC_ENABLED: ${{ secrets.AWS_ROLE_ARN != '' }}
+      SLACK_ENABLED: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@a1502cd9e758c50496cc9ac5308c4843bcd56d36 # v3.0.0
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          cli_config_credentials_token: ${{ secrets.TF_API_TOKEN }}
+
+      - name: Configure AWS credentials (OIDC)
+        if: env.AWS_OIDC_ENABLED == 'true'
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Terraform Init
+        run: terraform init -input=false ${{ inputs.backend-config }}
+
+      - name: Terraform Apply
+        run: |
+          VAR_FILE_ARG=""
+          if [ -n "${{ inputs.var-file }}" ]; then
+            VAR_FILE_ARG="-var-file=${{ inputs.var-file }}"
+          fi
+          terraform apply -auto-approve -input=false $VAR_FILE_ARG
+
+      - name: Terraform output summary
+        run: |
+          echo "## Terraform Apply Complete — ${{ inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          terraform output -no-color 2>/dev/null >> $GITHUB_STEP_SUMMARY || true
+
+      - name: Notify Slack
+        if: env.SLACK_ENABLED == 'true'
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001 # v1.25.0
+        with:
+          payload: |
+            {"text": ":white_check_mark: Terraform applied to *${{ inputs.environment }}* by ${{ github.actor }}"}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
